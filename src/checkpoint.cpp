@@ -479,6 +479,26 @@ Result<RecoveryReport> recover(WalEngine& wal, BufferPool& pool) {
     if (!ur.ok()) return Result<RecoveryReport>::Err("recover undo: " + ur.error());
     rep.undo = ur.value();
 
+    // **必须把已回滚的事务从活跃事务表里清掉。**
+    //
+    // 恢复期回滚走的是 `undo()`，它用**裸 `wal.append()`** 写 ABORT 记录，并不
+    // 经过 `Transaction::abort()`，所以注册表（`TxnRegistry`）里那些事务仍然是
+    // active。后果不是「多扫一点日志」：
+    //
+    //   · 紧接着的检查点会把已 abort 的事务**记成活跃**，下一次恢复又去回滚它
+    //     （回滚本身幂等，不损坏数据，但纯属白做，而且报告里的 txns_aborted
+    //     会莫名非零）。
+    //   · 保留策略拿 ATT 里未完成事务的 `first_lsn` 当回收下界，一个幽灵事务
+    //     会**永久钉住 WAL 回收** —— 磁盘一天天涨，而且没有任何报错指认元凶。
+    //
+    // 正常的崩溃重启换一个进程，注册表自然是空的，所以这个不一致只在
+    // 「恢复与登记同进程」时可见 —— 恰恰是管理工具、测试与在线恢复的用法。
+    //
+    // `att` 里正是崩溃瞬间未提交、因而刚刚被写上 ABORT 的那批事务。
+    for (const auto& kv : att) {
+        wal.txn_registry().remove(kv.first);
+    }
+
     return Result<RecoveryReport>::Ok(std::move(rep));
 }
 

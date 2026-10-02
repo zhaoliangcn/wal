@@ -1194,6 +1194,219 @@ void test_checkpoint_concurrent_with_transactions(const std::string& base) {
     std::filesystem::remove_all(wal_dir, ec);
 }
 
+// C17: 恢复必须把事务从活跃表里清掉
+//
+// 恢复期回滚走的是 `undo()`，它用**裸 `wal.append()`** 写 ABORT 记录，并不经过
+// `Transaction::abort()` —— 于是注册表（`TxnRegistry`）里那些「已经被恢复回滚」的
+// 事务仍然是 active。后果有两处，都不是「多扫一点日志」那种无害问题：
+//
+//   · 紧接着的检查点会把已 abort 的事务**记成活跃**，于是下一次恢复又去回滚它。
+//   · 保留策略拿 ATT 里未完成事务的 `first_lsn` 当回收下界（retention.cpp），
+//     一个幽灵事务会**永久钉住 WAL 回收** —— 磁盘一天天涨，没人知道是谁害的。
+//
+// 注意这只在「恢复与登记发生在同一进程」时才可见：正常的崩溃重启会换一个进程、
+// 注册表自然是空的。本用例刻意在**不重启引擎**的情况下调用 `recover()`。
+void test_recover_clears_txn_registry(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_recover_registry";
+    const std::string page_file = wal_dir + "/pages.dat";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    const auto committed = allocate_txn_id();
+    const auto crashed = allocate_txn_id();
+    CHECK(committed.ok());
+    CHECK(crashed.ok());
+
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+    auto* fs = new FileStore(page_file);
+    CHECK(fs->open().ok());
+    BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+    // 事务 1：提交，page 1 → GOOD
+    {
+        Transaction a(wal, pool, committed.value());
+        CHECK(a.begin().ok());
+        CHECK(a.update(1, 0, "orig", 4, "GOOD").ok());
+        CHECK(a.commit().ok());
+    }
+    CHECK(pool.flush_dirty(wal).ok());
+
+    // 检查点：ATT 为空
+    CHECK(create_checkpoint(wal, pool).ok());
+
+    // 事务 2：只 begin + update，故意不提交 → 崩溃时仍在运行
+    auto* leak = new Transaction(wal, pool, crashed.value());
+    CHECK(leak->begin().ok());
+    CHECK(leak->update(2, 0, "keep", 4, "LOST").ok());
+    CHECK(pool.flush_dirty(wal).ok());
+    CHECK_MSG(wal.txn_registry().contains(crashed.value()),
+              "崩溃前事务 2 应在活跃表里");
+
+    // ---- 同一个引擎、**不重启**，直接恢复
+    const Result<RecoveryReport> rep = recover(wal, pool);
+    CHECK_MSG(rep.ok(),
+              rep.ok() ? "" : ("recover 失败: " + rep.error()).c_str());
+    if (rep.ok()) {
+        CHECK_MSG(rep.value().undo.txns_aborted == 1,
+                  "事务 2 应被回滚");
+    }
+    CHECK_MSG(read_page(pool, 1, 0, 4) == "GOOD", "已提交数据必须保留");
+    CHECK_MSG(read_page(pool, 2, 0, 4) == "keep", "未提交改动必须被撤销");
+
+    // 恢复已经回滚了事务 2，它**不该**还在活跃表里
+    CHECK_MSG(!wal.txn_registry().contains(crashed.value()),
+              "恢复已回滚该事务，却仍留在活跃事务表里 —— "
+              "紧接着的检查点会把它记成活跃，保留策略还会被它的 first_lsn "
+              "永久钉住");
+
+    // 恢复之后再做检查点：ATT 必须是空的
+    bool found = false;
+    const Result<Lsn> ck = create_checkpoint(wal, pool);
+    CHECK(ck.ok());
+    const Result<CheckpointData> back =
+        find_last_checkpoint(wal, wal.next_lsn(), &found);
+    CHECK(found);
+    CHECK(back.ok());
+    CHECK_MSG(back.ok() && back.value().att.empty(),
+              "恢复后的检查点 ATT 必须为空（幽灵事务会让下一次恢复重复回滚）");
+
+    // 恢复之后引擎仍可正常使用
+    {
+        Transaction c(wal, pool, 3);
+        CHECK(c.begin().ok());
+        CHECK(c.update(3, 0, "void", 4, "LIVE").ok());
+        CHECK(c.commit().ok());
+    }
+    CHECK(pool.flush_dirty(wal).ok());
+    CHECK_MSG(read_page(pool, 3, 0, 4) == "LIVE",
+              "恢复之后必须还能正常提交新事务");
+
+    (void)leak;   // 故意泄漏，模拟崩溃现场
+    std::filesystem::remove_all(wal_dir, ec);
+}
+
+// C18: 同进程内两个引擎必须互不可见
+//
+// 活跃事务表刻意做成**每引擎一份**而不是进程全局单例（见 txn_registry.h）。
+// 这个决定此前只有「单元测试各测各的」，从未被端到端验证过 —— 而它错起来是
+// 灾难性的：A 的检查点若把 B 的事务写进自己的 ATT，恢复 A 时会去回滚 B 的
+// 日志，而那些 LSN 在 A 里根本不存在。
+//
+// 本用例同时开着两个引擎、各自的 WAL 目录与页文件，交替操作，然后检查：
+//   · A 的检查点 ATT 只含 A 的活跃事务，**不含** B 的
+//   · B 的检查点 ATT 为空（B 的事务已提交）
+//   · 恢复 A 之后 B 的 WAL 与页数据**完全不受影响**
+//
+// 换成全局单例时第一条就会失败。
+void test_two_engines_are_isolated(const std::string& base) {
+    const std::string dir_a = base + "/two_eng_a";
+    const std::string dir_b = base + "/two_eng_b";
+    std::error_code ec;
+    std::filesystem::remove_all(dir_a, ec);
+    std::filesystem::remove_all(dir_b, ec);
+
+    const auto a_txn = allocate_txn_id();
+    const auto b_txn = allocate_txn_id();
+    CHECK(a_txn.ok());
+    CHECK(b_txn.ok());
+
+    WalEngine wal_a({dir_a});
+    WalEngine wal_b({dir_b});
+    CHECK_MSG(wal_a.open().ok(), "引擎 A 应能打开");
+    CHECK_MSG(wal_b.open().ok(), "引擎 B 应能打开（不同目录互不冲突）");
+
+    // 直接钉住设计前提：两个引擎必须**各持一份**事务表。
+    //
+    // 下面那些行为断言（A 的 ATT 不含 B 的事务）依赖这个前提，但它们是间接的
+    // —— 一旦有人把访问器改成返回某个共享实例，还要等某个具体事务恰好在同一
+    // 检查点窗口里活跃才暴露。这一条是即时的、无概率的。
+    CHECK_MSG(&wal_a.txn_registry() != &wal_b.txn_registry(),
+              "两个引擎返回了同一张事务表 —— 必须是每引擎一份。"
+              "全局单例会让 A 的检查点记下 B 的事务，恢复 A 时去回滚 B 的日志");
+
+    auto* fsa = new FileStore(dir_a + "/pages.dat");
+    auto* fsb = new FileStore(dir_b + "/pages.dat");
+    CHECK(fsa->open().ok());
+    CHECK(fsb->open().ok());
+    BufferPool pool_a(std::unique_ptr<PageStore>(fsa), BufferPoolOptions{16});
+    BufferPool pool_b(std::unique_ptr<PageStore>(fsb), BufferPoolOptions{16});
+
+    // A 的事务：只 begin + update，故意不提交 ⇒ 活跃
+    auto* ta = new Transaction(wal_a, pool_a, a_txn.value());
+    CHECK(ta->begin().ok());
+    CHECK(ta->update(1, 0, "aaaa", 4, "AAAA").ok());
+    CHECK(pool_a.flush_dirty(wal_a).ok());
+
+    // B 的事务：正常提交 ⇒ 不再活跃
+    {
+        Transaction tb(wal_b, pool_b, b_txn.value());
+        CHECK(tb.begin().ok());
+        CHECK(tb.update(1, 0, "bbbb", 4, "BBBB").ok());
+        CHECK(tb.commit().ok());
+    }
+    CHECK(pool_b.flush_dirty(wal_b).ok());
+
+    CHECK(wal_a.txn_registry().contains(a_txn.value()));
+    CHECK_MSG(!wal_b.txn_registry().contains(b_txn.value()),
+              "B 的事务已提交，不该还在活跃表里");
+
+    // ---- A 的检查点：ATT 只应有 A 的事务
+    const Result<Lsn> ck_a = create_checkpoint(wal_a, pool_a);
+    CHECK(ck_a.ok());
+    {
+        bool found = false;
+        const Result<CheckpointData> da =
+            find_last_checkpoint(wal_a, wal_a.next_lsn(), &found);
+        CHECK(found);
+        CHECK(da.ok());
+        if (da.ok()) {
+            CHECK_MSG(da.value().att.count(a_txn.value()) == 1,
+                      "A 的 ATT 必须含 A 自己的活跃事务");
+            CHECK_MSG(da.value().att.count(b_txn.value()) == 0,
+                      "A 的 ATT 混进了 B 的事务 —— 事务表是进程全局的。"
+                      "恢复 A 时会去回滚 B 的日志，而那些 LSN 在 A 里不存在");
+        }
+    }
+
+    // ---- B 的检查点：ATT 应为空
+    {
+        const Result<Lsn> ck_b = create_checkpoint(wal_b, pool_b);
+        CHECK(ck_b.ok());
+        bool found = false;
+        const Result<CheckpointData> db =
+            find_last_checkpoint(wal_b, wal_b.next_lsn(), &found);
+        CHECK(found);
+        CHECK(db.ok());
+        CHECK_MSG(db.ok() && db.value().att.empty(),
+                  "B 没有活跃事务，ATT 必须为空（若含 A 的事务即说明表是全局的）");
+    }
+
+    // ---- 恢复 A，B 必须毫发无损
+    const Result<RecoveryReport> rep = recover(wal_a, pool_a);
+    CHECK_MSG(rep.ok(),
+              rep.ok() ? "" : ("恢复 A 失败: " + rep.error()).c_str());
+    CHECK_MSG(read_page(pool_a, 1, 0, 4) == "aaaa",
+              "A 的未提交改动必须被撤销");
+    CHECK_MSG(read_page(pool_b, 1, 0, 4) == "BBBB",
+              "恢复 A 绝不能碰 B 的页数据");
+
+    // B 仍可继续正常使用
+    {
+        const auto b2 = allocate_txn_id();
+        CHECK(b2.ok());
+        Transaction tb(wal_b, pool_b, b2.value());
+        CHECK(tb.begin().ok());
+        CHECK(tb.update(1, 0, "BBBB", 4, "CCCC").ok());
+        CHECK(tb.commit().ok());
+    }
+    CHECK_MSG(read_page(pool_b, 1, 0, 4) == "CCCC", "B 应仍能正常提交");
+
+    (void)ta;   // 故意泄漏，模拟 A 崩溃时仍在运行
+    std::filesystem::remove_all(dir_a, ec);
+    std::filesystem::remove_all(dir_b, ec);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1219,6 +1432,8 @@ int main(int argc, char** argv) {
          test_att_captured_after_checkpoint_begin},
         {"checkpoint_concurrent_with_transactions",
          test_checkpoint_concurrent_with_transactions},
+        {"two_engines_are_isolated", test_two_engines_are_isolated},
+        {"recover_clears_txn_registry", test_recover_clears_txn_registry},
         {"checkpoint_with_committed_txn_not_undone",
          test_checkpoint_with_committed_txn_not_undone},
         {"empty_dpt_redo_starts_at_checkpoint",

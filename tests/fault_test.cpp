@@ -468,33 +468,15 @@ if (r.ok()) {
             // `segments_.append()` 会失败（对 0 字节文件 pread 段头），
             // 那条记录被吞掉、`durable_lsn` 永远到不了它，`flush()` 于是
             // **永久挂起**。挂起不能当失败信号（CI 只看得到超时 job）。
-const FlushOutcome fo = bounded_flush(e, n2.value(), 5000);
-            if (!fo.done) {
-                CHECK_MSG(false,
-                          ("flush(" + std::to_string(n2.value()) +
-                           ") 挂住了 —— 写线程没能把这条记录落盘。"
-                           "段头未被重建时 append 会在读段头处失败，"
-                           "记录被吞掉，durable_lsn 便永远到不了")
-                              .c_str());
-                bail_on_hang("崩溃后追加的记录无法落盘，flush 永久挂起");
-            }
-            if (!fo.ok) {
-                // 写线程已报错并卡住（durable_lsn 再也不会前进）。此时**绝不能**
-                // 让引擎析构：`~FlushCoordinator` 的 stop_and_join() 会等一个
-                // 永远等不到的线程，测试进程直接挂死，连失败信息都出不来。
-                CHECK_MSG(false,
-                          ("崩溃后 flush 应成功: " + fo.error).c_str());
-                bail_on_hang("写线程因落盘失败而卡住，引擎不可安全析构");
-            }
-            if (!fo.done) {
-                bail_on_hang("崩溃后追加的那条记录无法落盘，flush 永久挂起");
-            }
+            const FlushOutcome fo = bounded_flush(e, n2.value(), 5000);
 
             // ---- 确定性检查：最新段的段头必须仍然是**合法段头**
             //
-            // 这一条不依赖任何等待，直接钉住「roll_to_locked 必须重建段头」。
-            // 少了重建，`write_off_` 停在 0，第一条新记录会写进本该是段头的
-            // 位置把它覆盖掉；下次 open() 就会把这个段判为损坏。
+            // 放在 flush 失败的处理**之前**，因为它给出的信息更接近根因：
+            // 段头没被重建时那条记录根本没写出去（append 先在读段头处失败），
+            // 文件仍是 0 字节 —— 断言会报「必须至少有段头那么长」，直接点出
+            // 「这个段压根没有段头」。若先因 flush 失败而 bail，就只能看到
+            // 「write failed at lsn N」，根因要靠推断。
             const auto segs_after = e.segment_list();
             CHECK_MSG(!segs_after.empty(), "应有段目录");
             if (!segs_after.empty()) {
@@ -508,14 +490,33 @@ const FlushOutcome fo = bounded_flush(e, n2.value(), 5000);
                 hf.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
                 CHECK_MSG(static_cast<size_t>(hf.gcount()) == sizeof(hdr),
                           ("最新段 " + hpath +
-                           " 必须至少有段头那么长（段头被记录覆盖了？）")
+                           " 必须至少有段头那么长。段头没被重建时，崩溃后"
+                           "追加的记录写不出去，文件仍是 0 字节；而若 "
+                           "write_off_ 停在 0 则会反过来把段头覆盖")
                               .c_str());
                 CHECK_MSG(hdr.magic == kSegmentMagic,
-                          "最新段的段头 magic 已被覆盖 —— "
-                          "崩溃后追加的记录写进了段头位置，"
-                          "下次 open() 会把这个段判为损坏");
+                          "最新段的段头 magic 已被覆盖 —— 崩溃后追加的记录"
+                          "写进了段头位置，下次 open() 会判为损坏");
                 CHECK_MSG(hdr.segment_no == newest,
                           "最新段段头里的 segment_no 与文件名不符");
+            }
+
+            if (!fo.done) {
+                CHECK_MSG(false,
+                          ("flush(" + std::to_string(n2.value()) +
+                           ") 挂住了 —— 写线程没能把这条记录落盘。"
+                           "段头未被重建时 append 会在读段头处失败，"
+                           "记录被吞掉，durable_lsn 便永远到不了")
+                              .c_str());
+                bail_on_hang("崩溃后追加的记录无法落盘，flush 永久挂起");
+            }
+            if (!fo.ok) {
+                // 写线程已报错并卡住（durable_lsn 再也不会前进）。此时**绝不能**
+                // 让引擎析构：`~FlushCoordinator` 的 stop_and_join()` 会等一个
+                // 永远等不到的线程，测试进程直接挂死，连失败信息都出不来。
+                CHECK_MSG(false,
+                          ("崩溃后 flush 应成功: " + fo.error).c_str());
+                bail_on_hang("写线程因落盘失败而卡住，引擎不可安全析构");
             }
         }
     }
