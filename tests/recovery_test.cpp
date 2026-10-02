@@ -1046,8 +1046,8 @@ void test_empty_rolled_segment_recovers(const std::string& base) {
 // 而不是无声地卡住。
 //
 // 挂起为什么难在同进程内收场：卡住的线程持有 flush 等待，不能安全地 join，
-// 只能用 detach 让进程退出时被强杀——那就丢掉了「哪个用例挂起」的信息。
-// 因此这里把 flush 放到 detached 线程 + 有界等待里。
+// 只能用 detach —— 但那会丢掉「哪个用例挂起」的信息。因此这里把 flush 放到
+// 独立线程 + 有界等待里：正常路径 join（线程确实退出了），挂起路径 detach。
 struct FlushOutcome {
     bool done{false};
     bool ok{false};
@@ -1056,29 +1056,37 @@ struct FlushOutcome {
 
 // 有界等待 flush 完成。返回 done=false 表示它**挂住了**（例如 durable_lsn
 // 被 LSN 空洞卡住，永远等不到那个 LSN）。
+//
+// **正常路径必须 join，不能只 detach。** 只等一个标志位是不够的：标志位是在
+// 线程返回**之前**置位的，于是 detach 之后线程可能仍在运行、而它持有
+// `WalEngine&`。调用方随后销毁引擎（unique_ptr 出作用域），线程收尾时就会
+// 访问已释放的引擎 —— 症状是「崩在毫不相干的地方、时机飘忽」。本轮在
+// fault_test 上实测到过一次，崩在下一阶段、所有打印都已输出之后。
+//
+// 超时路径不能 join（那正是要避免的卡死），只能 detach；好在调用方紧接着就
+// 返回，不会再销毁那个引擎。
 FlushOutcome bounded_flush(WalEngine& e, Lsn lsn, int timeout_ms) {
-    auto done = std::make_shared<std::atomic<bool>>(false);
-    auto res = std::make_shared<FlushOutcome>();
-    std::thread([&e, lsn, done, res]() {
+    FlushOutcome out;
+    std::atomic<bool> finished{false};
+    std::thread th([&e, lsn, &out, &finished]() {
         const Status st = e.flush(lsn);
-        res->ok = st.ok();
-        res->error = st.error();
-        res->done = true;
-        done->store(true, std::memory_order_release);
-    }).detach();
+        out.ok = st.ok();
+        out.error = st.error();
+        finished.store(true, std::memory_order_release);
+    });
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(timeout_ms);
     while (std::chrono::steady_clock::now() < deadline) {
-        if (done->load(std::memory_order_acquire)) {
-            FlushOutcome out;
-            out.done = true;
-            out.ok = res->ok;
-            out.error = res->error;
-            return out;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (finished.load(std::memory_order_acquire)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    return FlushOutcome{};   // done = false ⇒ 挂起
+    if (finished.load(std::memory_order_acquire)) {
+        out.done = true;
+        th.join();          // 正常路径：确保线程已退出，引擎才可被销毁
+    } else {
+        th.detach();        // 挂起：只能 detach，调用方随即返回且不销毁引擎
+    }
+    return out;
 }
 
 void test_truncate_then_append_must_not_gap(const std::string& base) {

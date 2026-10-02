@@ -1,5 +1,9 @@
 // fault_test.cpp —— 基于 FAULT_POINT 的崩溃恢复测试（需 ENABLE_FAULT_INJECTOR=ON）
 // 逐个崩溃点注入，验证恢复后的行为符合 WAL 规则。
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <memory>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -218,8 +222,75 @@ void test_crash_during_recovery(const std::string& base) {
 //   · 崩溃后 `open()` 必须成功 —— 滚动是低频事件，崩溃最容易聚集在这里，
 //     把正常中间态判成损坏就等于让 WAL 永久锁死
 //   · 崩溃前已 flush 的记录必须一条不少、字节不变
-//   · 存活的 LSN 必须是期望集合的**前缀**（尾部允许丢，不能有内部空洞）
-//   · 必须能继续追加，且新 LSN 不与任何存活记录撞号
+//   · 存活的 LSN 必须是从 1 起的**连续一段**（尾部允许丢，不能有内部空洞）
+//   · 必须能继续追加，flush 不得挂起，且新 LSN 不与任何存活记录撞号
+//   · 最新段的**段头必须仍是合法段头** —— 直接钉住「roll_to_locked 必须
+//     重建段头」。少了重建，write_off_ 停在 0，第一条新记录会写进段头位置
+//     把它覆盖，下次 open() 就把这个段判为损坏。
+
+struct FlushOutcome {
+    bool done{false};
+    bool ok{false};
+    std::string error;
+};
+
+// 有界等待 flush 完成。返回 done=false 表示它**挂住了**。
+//
+// 为什么必须有：段头未被重建时，写线程的 segments_.append() 会失败（对
+// 0 字节文件 pread 段头失败），那条记录被吞掉，durable_lsn 永远到不了它，
+// flush() 于是永久等待。挂起在 CI 上只表现为「job 超时」，看不到失败原因。
+//
+// **正常路径必须 join，不能只 detach。** 只等一个标志位是不够的：detach 之后
+// 那个线程可能还没真正退出，而它持有 `WalEngine&`。此时若调用方销毁引擎
+// （unique_ptr 出作用域），线程随后收尾时就会访问已释放的引擎 —— 症状是
+// 「崩在毫不相干的地方、且时机飘忽」，极难定位（本轮实测：崩在下一阶段，
+// 连本阶段的调试打印都已全部输出之后）。
+//
+// 超时路径不能 join（那正是要避免的卡死），只能 detach；好在紧接着就
+// bail_on_hang() 结束进程，不会有人再去销毁引擎。
+FlushOutcome bounded_flush(WalEngine& e, Lsn lsn, int timeout_ms) {
+    FlushOutcome out;
+    std::atomic<bool> finished{false};
+    std::thread th([&e, lsn, &out, &finished]() {
+        const Status st = e.flush(lsn);
+        out.ok = st.ok();
+        out.error = st.error();
+        finished.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (finished.load(std::memory_order_acquire)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (finished.load(std::memory_order_acquire)) {
+        out.done = true;
+        th.join();          // 正常路径：确保线程已退出，引擎才可被销毁
+    } else {
+        th.detach();        // 挂起：只能 detach，紧接着就终止进程
+    }
+    return out;
+}
+
+// 挂起后必须**立即终止本进程**，不能只是泄漏引擎再返回。
+//
+// 两条路都试过：
+//   · 泄漏引擎再返回 → 进程退出时那个仍卡在等待里的 detached 线程还在跑，
+//     CRT 的退出路径与它并发使用内部状态 → `0xC0000409`，而且 stdout 缓冲区
+//     的内容全部丢失，失败信息一条都看不到。
+//   · 正常返回让引擎析构 → `~FlushCoordinator` 走 `stop_and_join()`，而写线程
+//     永远等不到 `durable_lsn` 前进 ⇒ 整个进程卡死。
+//
+// 所以：先把失败信息打到 stderr 并 flush，再 `_Exit(1)`。CHECK_MSG 写的是
+// stderr（无缓冲），所以信息一定送得出去；跳过静态析构也就避开了与那个卡住
+// 的线程并发退出。代价是本进程剩余用例不再跑 —— 引擎一旦卡死，本来也跑不动了。
+[[noreturn]] void bail_on_hang(const char* what) {
+    std::fprintf(stderr, "ABORTING: %s\n", what);
+    std::fflush(stderr);
+    std::fflush(stdout);
+    std::_Exit(1);
+}
+
 void test_crash_during_segment_roll(const std::string& base,
                                     const char* point) {
     const std::string dir = base + "/roll_" + point;
@@ -252,32 +323,51 @@ void test_crash_during_segment_roll(const std::string& base,
     CHECK_MSG(expected.size() == 12, "阶段 1 应写入 12 条");
     if (expected.empty()) return;
 
-// ---- 阶段 2：武装注入点，继续写直到触发段滚动
+    WalOptions o;
+    o.dir = dir;
+    o.segment_capacity = 8 * 1024;
+
+    // ---- 阶段 2：武装注入点，继续写直到触发段滚动
     //
     // 注入点位于 `roll_to_locked`，而段滚动发生在**写线程**里。写线程自己捕获
     // FaultTriggered 并转成 flush 错误（见 FlushCoordinator 的 catch），所以异常
     // **不会**传播到这里的 try。因此改用「注入点是否已被消费」来判定触发：
     // `trigger_if_set` 命中后会自我解除武装。
     bool triggered = false;
+    bool hung = false;
+    //
+    // 引擎用 unique_ptr 持有：一旦检测到 flush 挂起，就要**故意泄漏**它。
+    // 挂起时写线程正卡在一个已经被吞掉的 LSN 上，析构会走 `stop_and_join()`，
+    // 而那个线程永远等不到 `durable_lsn` 前进 —— 于是连「报告失败」这一步
+    // 都会变成整个测试进程卡死。泄漏是这里唯一能让失败信息真正打出来的办法。
     {
+        auto engine = std::unique_ptr<WalEngine>(new WalEngine(o));
+        WalEngine& e = *engine;
 #ifdef FAULT_INJECTOR
         FaultInjector::arm(point);
 #endif
-        WalOptions o;
-        o.dir = dir;
-        o.segment_capacity = 8 * 1024;
         try {
-            WalEngine e(o);
             const Status st = e.open();
             CHECK_MSG(st.ok(), ("阶段 2 应能打开: " + st.error()).c_str());
-            if (!st.ok()) return;
+            if (!st.ok()) {
+                engine.release();
+                return;
+            }
             Lsn prev = expected.back();
             for (int i = 100; i < 600; ++i) {
                 auto r = e.append(RecordType::UPDATE, 1, prev, body_of(i));
                 if (!r.ok()) break;
                 prev = r.value();
-                // 写线程捕获注入异常后 flush 会失败 —— 那是预期的触发信号
-                if (!e.flush(prev).ok()) break;
+                // 写线程捕获注入异常、或段头缺失导致 append 失败时，这条
+                // 记录会被吞掉，durable_lsn 永远到不了 —— flush 会**永久
+                // 挂起**。所以这里也必须有界：是否触发改由 is_armed() 判定，
+                // 不依赖 flush 的返回值。
+                const FlushOutcome fo = bounded_flush(e, prev, 5000);
+                if (!fo.done) {
+                    hung = true;
+                    break;
+                }
+                if (!fo.ok) break;
             }
         } catch (const std::exception&) {
             // 若注入点落在调用线程（如 open 期间的 roll_to_locked）也会走到这
@@ -285,6 +375,14 @@ void test_crash_during_segment_roll(const std::string& base,
 #ifdef FAULT_INJECTOR
         triggered = !FaultInjector::is_armed(point);
 #endif
+        if (hung) {
+            CHECK_MSG(false,
+                      "阶段 2 的 flush 挂住了：写线程没能落盘某条记录。"
+                      "段头未被重建时 append 会在读段头处失败，记录被吞掉，"
+                      "durable_lsn 便永远到不了");
+            FaultInjector::disarm_all();
+            bail_on_hang("段滚动崩溃后写线程卡住（段头未重建?）");
+        }
     }
 
 #ifdef FAULT_INJECTOR
@@ -305,8 +403,11 @@ void test_crash_during_segment_roll(const std::string& base,
 #endif
 
     // ---- 阶段 3：崩溃后必须能重新打开，且已 flush 的记录完好
+    WalOptions o3;   // 阶段 3 用默认段容量：与阶段 1/2 写入时的容量无关
+    o3.dir = dir;
+    auto engine3 = std::unique_ptr<WalEngine>(new WalEngine(o3));
     {
-        WalEngine e({dir});
+        WalEngine& e = *engine3;
         const Status st = e.open();
         CHECK_MSG(st.ok(),
                   ("滚动中途崩溃后 open() 必须成功（这是滚动的正常中间态，"
@@ -362,9 +463,66 @@ if (r.ok()) {
                        " 必须大于崩溃前存活的末条 " + std::to_string(max_alive) +
                        "，否则会与已有记录撞号")
                           .c_str());
-            CHECK_MSG(e.flush(n2.value()).ok(), "崩溃后应能 flush");
+
+            // flush 必须用**有界等待**：若段头没被重建，写线程的
+            // `segments_.append()` 会失败（对 0 字节文件 pread 段头），
+            // 那条记录被吞掉、`durable_lsn` 永远到不了它，`flush()` 于是
+            // **永久挂起**。挂起不能当失败信号（CI 只看得到超时 job）。
+const FlushOutcome fo = bounded_flush(e, n2.value(), 5000);
+            if (!fo.done) {
+                CHECK_MSG(false,
+                          ("flush(" + std::to_string(n2.value()) +
+                           ") 挂住了 —— 写线程没能把这条记录落盘。"
+                           "段头未被重建时 append 会在读段头处失败，"
+                           "记录被吞掉，durable_lsn 便永远到不了")
+                              .c_str());
+                bail_on_hang("崩溃后追加的记录无法落盘，flush 永久挂起");
+            }
+            if (!fo.ok) {
+                // 写线程已报错并卡住（durable_lsn 再也不会前进）。此时**绝不能**
+                // 让引擎析构：`~FlushCoordinator` 的 stop_and_join() 会等一个
+                // 永远等不到的线程，测试进程直接挂死，连失败信息都出不来。
+                CHECK_MSG(false,
+                          ("崩溃后 flush 应成功: " + fo.error).c_str());
+                bail_on_hang("写线程因落盘失败而卡住，引擎不可安全析构");
+            }
+            if (!fo.done) {
+                bail_on_hang("崩溃后追加的那条记录无法落盘，flush 永久挂起");
+            }
+
+            // ---- 确定性检查：最新段的段头必须仍然是**合法段头**
+            //
+            // 这一条不依赖任何等待，直接钉住「roll_to_locked 必须重建段头」。
+            // 少了重建，`write_off_` 停在 0，第一条新记录会写进本该是段头的
+            // 位置把它覆盖掉；下次 open() 就会把这个段判为损坏。
+            const auto segs_after = e.segment_list();
+            CHECK_MSG(!segs_after.empty(), "应有段目录");
+            if (!segs_after.empty()) {
+                const uint64_t newest = segs_after.back().seg_no;
+                char name[32];
+                std::snprintf(name, sizeof(name), "%016llu.wal",
+                              static_cast<unsigned long long>(newest));
+                const std::string hpath = dir + "/" + name;
+                std::ifstream hf(hpath, std::ios::binary);
+                SegmentHeader hdr{};
+                hf.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+                CHECK_MSG(static_cast<size_t>(hf.gcount()) == sizeof(hdr),
+                          ("最新段 " + hpath +
+                           " 必须至少有段头那么长（段头被记录覆盖了？）")
+                              .c_str());
+                CHECK_MSG(hdr.magic == kSegmentMagic,
+                          "最新段的段头 magic 已被覆盖 —— "
+                          "崩溃后追加的记录写进了段头位置，"
+                          "下次 open() 会把这个段判为损坏");
+                CHECK_MSG(hdr.segment_no == newest,
+                          "最新段段头里的 segment_no 与文件名不符");
+            }
         }
     }
+    // 必须先关掉引擎再删目录：Windows 上删除仍有打开句柄的文件会抛
+    // filesystem_error，没人接 → terminate → 0xC0000409。engine3 声明在
+    // 块外，所以要显式 reset()（SKILL 规则 81）。
+    engine3.reset();
     std::filesystem::remove_all(dir);
 }
 
