@@ -1,0 +1,2170 @@
+# C++17 WAL 引擎设计方案（对齐当前实现）
+
+> **本文档与代码的关系**：已实现部分标注 `[已实现]` 并给出对应文件；
+> 规划中但尚未实现的部分标注 `[未实现]`，集中放在第七章与第十三章。
+> 第十三章记录文档与实现的历史差异，供追溯。
+
+## 一、C++17 兼容性约束
+
+C++17 相比 C++20 缺少以下特性，方案中需替代：
+
+| C++20 特性 | C++17 替代方案 | 本项目实际使用 |
+|-----------|---------------|---------------|
+| `std::span` | 自定义 `ByteView` | `include/wal/byte_view.h` 已定义，但 `append` 仍收 `std::vector<std::byte>`（见 13.1） |
+| designated initializers `{.a=1}` | 普通构造函数 / 聚合初始化 | 用 `WalRecord::Make()` 工厂 |
+| `std::atomic::wait/notify` | `std::condition_variable` | `FlushCoordinator` 全部等待路径 |
+| `std::latch` / `std::barrier` | `condition_variable` + 计数器 | 未使用 |
+| `std::bit_cast` | `std::memcpy` | `bit_cast_cxx17<T>()` |
+| Concepts | SFINAE / `static_assert` | 用 `static_assert` 锁定格式布局 |
+| `std::source_location` | `__FILE__` / `__LINE__` | `FAULT_POINT` 宏 |
+| 三路比较 `<=>` | 手写 `operator<` | 未使用 |
+
+其余 C++17 可用：`std::byte`、`std::optional`、`std::string_view`、
+`std::filesystem`、结构化绑定、`if constexpr`、`inline` 变量。
+
+**编译要求**：`CMAKE_CXX_STANDARD 17` + `STANDARD_REQUIRED ON` + `EXTENSIONS OFF`。
+实测环境：MSVC 2022 (v143) / Release。
+
+---
+
+## 二、总体架构
+
+### 2.1 已实现的数据通路 `[已实现]`
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│  调用方（当前为测试；生产需接入事务层）                        │
+│  WalEngine::append / flush / scan / truncate / recover       │
+└──────────────────────────┬───────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│  WalEngine  (src/wal_engine.cpp)                              │
+│  · LSN 分配（LsnAllocator::fetch_add）                        │
+│  · 记录序列化（header + body 拼接成 wire 字节）                │
+│  · 按 thread_id 哈希选 stripe                                 │
+│  · 背压自旋重试（写线程停止时须退出）                          │
+└──────────────────────────┬───────────────────────────────────┘
+                           │ try_push(lsn, wire)
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│  FlushCoordinator  (src/flush_coordinator.cpp)                │
+│  4 × WalRingBuffer<1024>  (MPSC 无锁，按 stripe 分)           │
+│  · 写线程：drain → sort → 写连续前缀 → fsync → 推进水位线     │
+│  · 组提交：一次 fsync 唤醒所有 flush() 等待者                  │
+└──────────────────────────┬───────────────────────────────────┘
+                           │ append(rec) / sync()
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│  SegmentManager  (src/segment_manager.cpp)                    │
+│  · 段目录：seg_no → (first_lsn, last_lsn, valid_bytes)         │
+│  · 按字节容量滚动到新段（默认 64MB）                            │
+│  · 追加写 + 当前段稀疏 LSN→偏移索引                             │
+│  · scan_segment：区分 torn write 与真实损坏                   │
+│  · truncate()：跨段删除 + 回退 file_end_lsn_ + 重建索引        │
+│  · 目录独占锁（防同目录多实例静默踩踏）                        │
+└──────────────────────────────────────────────────────────────┘
+                           │ 段目录清单（append-only）
+                           ▼
+              ┌────────────────────────────┐
+              │  wal_manifest.bin           │
+              │  使 open() 降到 O(段数)     │
+              └────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│  Analysis  (src/analysis.cpp)                    `[部分实现]`  │
+│  · ATT：崩溃瞬间仍在进行的事务                                │
+│  · prev_lsn 链校验（Redo 之前发现日志不完整）                  │
+│  · max-recLSN：为 Undo 界定了起点                              │
+└──────────────────────────────────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│  BufferPool  (src/buffer_pool.cpp)                `[已实现]`  │
+│  · 固定尺寸页帧 + pin/unpin + 脏页追踪                        │
+│  · WAL-before-page 在 flush_dirty 中被结构性强制              │
+│  · recLSN（首次变脏时的 LSN）= DPT 的来源                    │
+└──────────────────────────────────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│  Transaction  (src/transaction.cpp)                `[已实现]`  │
+│  · update() 保证「append 日志 → 应用到页」的顺序             │
+│  · commit() 返回前 COMMIT 已 fsync                            │
+│  · abort() 复用 undo_transaction()，与恢复期 Undo 同一份实现  │
+└──────────────────────────────────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│  TxnRegistry  (src/txn_registry.cpp)                `[已实现]` │
+│  · 每引擎一份的活跃事务表（检查点 ATT 的运行期来源）          │
+│  · Transaction 自动维护：begin/append/commit/abort/析构        │
+│  · Analysis 从它的种子开始 —— 漏记 = 未提交数据静默上盘      │
+└──────────────────────────────────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│  Checkpoint  (src/checkpoint.cpp)                  `[已实现]`  │
+│  · ATT + DPT 序列化进 CHECKPOINT_END，跨重启可重建 redo 起点 │
+│  · recover()：Analysis → Redo → Undo 的完整流程             │
+│  · 链断裂时拒绝恢复，不猜测状态                              │
+└──────────────────────────────────────────────────────────────┘
+                           │
+                           ▼
+┌──────────────────────────────────────────────────────────────┐
+│  LockManager  (src/lock_manager.cpp)              `[已实现]`  │
+│  · 字节区间锁，冲突与死锁避免（严格全局定序）                │
+│  · 锁持有到事务结束（严格 2PL）                              │
+│  · 防止「事务 A 的 abort 覆盖事务 B 已提交的改动」           │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### 2.2 未实现的模块 `[未实现]`
+
+以下模块在设计中定义，但代码中不存在，**不要假定它们可用**：
+
+- 行锁与死锁避免已实现（见 7.11），但：锁只在进程内（模型本身是单进程，
+  目录独占锁阻止第二进程）、**共享→独占升级不支持**、同一事务内多次 update
+  必须按 `(page, offset)` 升序。
+- 检查点已实现（§8.1），但**仍是同步的**：`create_checkpoint` 会阻塞调用方
+  直到 `flush_dirty` 完成，无法周期性自动执行。异步化在原理上可行
+  （见 8.1.5），但本轮实现稳定崩溃，已定位到
+  `FlushCoordinator::stop_and_join()`，尚未查清根因。
+- 四维截断只实现两维（§8.2）。复制与备份侧的截断水位未知，
+  `compute_truncate_lsn` 只能保证「不截断本进程需要的日志」，**不能**
+  宣称 WAL 可被回收。
+- WAL 复制（shipper / 复制槽）与归档（压缩 / 加密）
+- 时间窗口式的段回收（当前只有段数 / 字节数窗口）
+- 监控指标与性能基准
+
+### 2.3 当前实现真正保证的不变量
+
+1. **提交持久化**：`flush(lsn)` 返回 OK 时，`lsn` 及其之前的所有记录已 `fsync`。
+2. **段文件内 LSN 严格递增**（第六章 / 6.3）。这是恢复扫描与 `truncate()`
+   正确性的基础。
+3. **LSN 全局单调且不复用**：`open()` 与 `recover()` 都从 `file_end_lsn_ + 1`
+   继续；`truncate()` 同步回退 `file_end_lsn_`。
+4. **恢复可重复执行**：`open()` 多次调用结果一致。
+5. **段目录一致性**：段号连续、段间 LSN 范围不交叠、段头 `segment_no` 与文件名
+   一致——任一不满足即拒绝启动（7.1）。
+6. **静默失败禁令**：段损坏、段缺失、写入失败都必须显式报错，
+   不得返回残缺结果（见 7.2 / 7.3）。
+7. **WAL-before-page**：`flush_dirty` 在写任何页之前先把 WAL 刷到覆盖该页的
+   LSN，调用方无法绕过（7.8）。
+8. **恢复不得臆造状态**：事务的第一条可见记录不是 BEGIN 时，必须计入
+   `broken_chains` 并跳过，**绝不能**凭空创建 `first_lsn = kNullLsn` 的条目
+   （Undo 会从 0 起步，等于什么都不回滚）。见 7.7。
+
+9. **日志必须先于页可见**：`scan()` 只读段文件，故 `append()` 的记录在
+   flush 之前对遍历不可见。沿 `prev_lsn` 链操作前必须先 flush 到链尾
+   （见 7.10.4）。
+10. **恢复状态不得凭空补全**：DPT 随检查点落盘（§8.1），但链断裂时
+   `recover()` 直接拒绝而非猜测（见 8.1.3）。宁可显式失败，也不要用
+   「全部日志」冒充正确的起点。
+11. **检查点顺序不可调换**：先采集 DPT、后持久化 END、最后刷页。
+   `flush_dirty` 会清 `rec_lsn`，END 未持久化就刷页会让 redo 起点算错
+   （见 8.1.1）。
+12. **编码必须确定性**：检查点 ATT 按 `txn_id`、DPT 按 `page_id` 排序。
+   否则同一状态会因哈希遍历顺序编码出不同字节，「同一个检查点」失去唯一定义
+   （见 8.1）。
+13. **锁是正确性前提**：无锁时事务 A 的 abort 会覆盖事务 B 已提交的改动
+   —— 静默数据损坏，无任何错误信号。冲突的 update 必须**当场**被拒，
+   不能等 abort 时再补救（见 7.11.1）。
+14. **取锁必须在写日志之前**：日志已写而取锁失败，会留下「以为自己改过
+   某页」的日志，Undo 据此覆盖别人的数据（见 7.11.5）。
+15. **锁持有到事务结束**：abort 之前释放会让别的事务看到正在被回滚的
+   中间状态；commit 之前释放更糟——commit 的 fsync 可能失败，事务状态
+   不确定（见 7.11.6）。
+16. **缓存类结构坏了只能回退，绝不能报错**：段清单与稀疏索引都能从段文件
+    重建，因此它们的任何问题（缺失 / 损坏 / 版本不符 / 越界）都只许退化为
+    全扫描，不许变成读错误——否则一个可重建的缓存损坏会让恢复直接不可用
+    （见 7.1 / 7.4.1）。
+17. **检查点的 ATT 必须完整记录活跃事务**：漏记一个事务意味着恢复不会 Undo
+    它，其未提交改动会留在页上**变成可见数据**——没有报错、没有告警。
+    所以 ATT 由 `Transaction` 自动维护，且 Analysis 必须从该 ATT 种子开始
+    （见 7.10.8）。
+18. **事务表的 `last_lsn` 单调**：`touch()` 忽略更小的值。回退会让 Undo 从更早
+    处起步，漏掉该事务后续的记录（见 7.10.8）。
+19. **LSN 不得复用**：新记录的 LSN 必须大于日志中已有的一切。段的滚动与崩溃
+    恢复都可能让「当前段为空」，此时末尾 LSN 必须取**上一段**的 `last_lsn`，
+    否则分配器从 1 重来，`prev_lsn` 链与 Redo 幂等判定同时失效，且无任何报错
+    （见 7.6.2）。
+20. **滚动流程的正常中间态不能当损坏**：比段头还短的段文件是「创建文件」与
+    「写段头」之间崩溃留下的，必然不含记录（记录只能在段头写完后追加）。当成
+    损坏会让一次滚动中的崩溃永久锁死 WAL（见 7.6.1）。
+21. **`truncate` 必须同时停写线程并回退分配器**：只转调 `SegmentManager::truncate`
+    会留下 LSN 空洞（`durable_lsn` 是连续前缀 ⇒ 之后每次 `flush()` 永久挂起），
+    而写线程仍持旧 `next_expected_lsn_` 时它连 `stop_and_join()` 都收不回来
+    （见 7.6.3）。
+22. **挂起不能当失败信号**：测试里的挂起表现为整个进程卡死，CI 只看到超时。
+    要先用不依赖等待的断言把根因钉住，挂起检测放在有界等待里，且检测到挂起后
+    必须**泄漏**那个引擎再返回——否则析构本身就会卡死，失败信息永远打不出来
+    （见 7.6.3）。
+23. **Windows 上先关引擎再删目录**：`std::filesystem::remove_all` 对仍有打开句柄的
+    文件会抛 `filesystem_error`；测试里没人接 → `terminate` → `0xC0000409`。
+    表现为「用例跑完却崩在最后一行」，与真实缺陷极难区分。
+17. **索引偏移只属于它所在的那一段**：跨段范围读时只有第一个相交的历史段能
+   用索引前移起点。把一段的偏移套用到别的段文件上，会 seek 到记录中间，
+   报出 `record magic mismatch` 这种看似数据损坏实为用错索引的错误
+   （见 7.4.2）。
+18. **性能优化必须可观测**：索引是性能改进，禁用它不改变任何返回值，
+   正确性测试全都发现不了。必须有读放大之类的统计；而统计必须打在
+   「真正使用」的位置，不是「找到」的位置（见 7.4.4）。
+19. **未知 ≠ 无需求**：外部消费者（复制/备份）未注册或未报水位时，其需求是
+   **未知**而非 0。当成 0 会在「复制刚接上」的窗口删掉日志，从库永久缺日志
+   且无任何报错。默认必须拒绝回收（见 8.2.2）。
+20. **保留策略必须同时保护检查点自己**：检查点记录就在 WAL 里，删掉它
+   `recover()` 直接失败。「redo 起点之前的都能删」是错的（见 8.2.4）。
+21. **保留窗口必须在删除之前收紧**：先算「最多能删几段」再定水位，然后才删。
+   事后再检查窗口毫无意义——段已经删了（见 8.2.5）。
+22. **`truncate` 删尾部，`discard_before` 删头部**：方向相反，是两个操作。
+   只有 `truncate` 时 WAL 目录只能单调增长（见 8.3）。
+
+尚未保证的：异步检查点、复制/备份侧的截断水位（见 §8.2）、变长更新与
+行级 DELETE（见 7.9.7）。
+
+---
+
+## 三、基础类型
+
+### 3.1 Result / Status `[已实现]`
+
+`include/wal/result.h`。**无返回值场景用 `Status`，不能用 `Result<void>`** ——
+`Result<T>` 的成员 `T value_{}` 对 `void` 是非良构，模板无法实例化。
+
+```cpp
+template <typename T>
+class Result {
+public:
+    static Result Ok(T value) { return Result(std::move(value), {}); }
+    static Result Err(std::string msg) { return Result({}, std::move(msg)); }
+
+    bool ok() const noexcept { return error_.empty(); }
+    const std::string& error() const noexcept { return error_; }
+    T& value() { return value_; }
+    const T& value() const { return value_; }
+private:
+    Result(T value, std::string err)
+        : value_(std::move(value)), error_(std::move(err)) {}
+    T value_{};
+    std::string error_;
+};
+
+class Status {   // 独立类，非 Result<void>
+public:
+    static Status Ok() { return Status({}); }
+    static Status Err(std::string msg) { return Status(std::move(msg)); }
+    bool ok() const noexcept { return error_.empty(); }
+    const std::string& error() const noexcept { return error_; }
+private:
+    explicit Status(std::string err) : error_(std::move(err)) {}
+    std::string error_;
+};
+```
+
+`ok()` 以 `error_` 是否为空判定，因此 `Status::Err("")` 会被误判为成功——
+所有错误消息必须非空。
+
+### 3.2 ByteView `[已实现但未接入]`
+
+`include/wal/byte_view.h`，C++17 替代 `std::span` 的只读字节视图。
+当前**没有任何代码引用它**（`WalEngine::append` 直接收
+`std::vector<std::byte>`，见 13.1）。
+
+```cpp
+class ByteView {
+public:
+    ByteView() = default;
+    ByteView(const std::byte* data, size_t size) : data_(data), size_(size) {}
+    template <size_t N>
+    ByteView(const std::array<std::byte, N>& arr)
+        : data_(arr.data()), size_(N) {}
+    const std::byte* data() const noexcept { return data_; }
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    const std::byte* begin() const noexcept { return data_; }
+    const std::byte* end() const noexcept { return data_ + size_; }
+    const std::byte& operator[](size_t i) const { return data_[i]; }
+private:
+    const std::byte* data_{nullptr};
+    size_t size_{0};
+};
+```
+
+注：`ByteView` 与 `bit_cast_cxx17` 定义在**全局命名空间**，
+而其余全部类型在 `wal::` 命名空间内。接入时需一并迁移。
+
+### 3.3 LSN `[已实现]`
+
+`include/wal/lsn.h`。LSN 是**每条记录 +1 的逻辑序号**，不是字节偏移。
+
+```cpp
+using Lsn = uint64_t;
+
+constexpr Lsn kNullLsn = 0;
+constexpr Lsn kMaxLsn  = std::numeric_limits<Lsn>::max();
+
+// 单段文件的**字节**容量上限
+constexpr uint64_t kDefaultSegmentCapacity = 64ULL * 1024 * 1024;  // 64MB
+```
+
+**LSN 不能反推文件位置**，因此段边界完全由 `SegmentManager` 维护的
+**段目录**决定——`std::vector<SegmentInfo>`，每段记录
+`seg_no` / `first_lsn` / `last_lsn` / `valid_bytes`（见 7.1）。
+
+段文件命名：`%016llu.wal`，如 `0000000000000000.wal`。**段号必须连续**——
+`open()` 检测到缺口即报错，因为缺口意味着数据缺失，不能当作「中间没有数据」。
+
+### 3.4 LSN 分配器 `[已实现]`
+
+`include/wal/lsn_allocator.h`。`relaxed` 足够——递增性由计数器本身保证。
+
+```cpp
+class LsnAllocator {
+public:
+    Lsn allocate() noexcept {
+        return next_lsn_.fetch_add(1, std::memory_order_relaxed);
+    }
+    Lsn peek() const noexcept {
+        return next_lsn_.load(std::memory_order_relaxed);
+    }
+    void reset(Lsn start) noexcept {   // open() 与 recover() 都调用
+        next_lsn_.store(start, std::memory_order_relaxed);
+    }
+private:
+    std::atomic<Lsn> next_lsn_{1};
+};
+```
+
+**`open()` 必须重置分配器**（详见 7.6）——否则分配器从 1 开始，
+而写线程的 `next_expected_lsn_` 取自 `file_end_lsn_`，两者永不相遇，
+`append()` 会永久挂起。
+
+---
+
+## 四、WAL 格式
+
+### 4.1 记录头 `[已实现]`
+
+`include/wal/format.h`。布局 48 字节，`#pragma pack(1)`。
+
+```cpp
+#pragma pack(push, 1)
+struct WalRecordHeader {
+    uint32_t magic;       // kRecordMagic = 0x57414C21 ("WAL!")
+    uint16_t version;     // kFormatVersion = 1
+    uint16_t flags;       // 恒为 0
+    uint64_t lsn;
+    uint64_t prev_lsn;    // 同事务上一条记录；CLR 中复用为 undo_next_lsn
+    uint64_t txn_id;
+    uint32_t type;        // RecordType
+    uint32_t length;      // body 字节数
+    uint32_t crc32c;
+    uint32_t padding;     // 恒为 0
+};
+#pragma pack(pop)
+
+static_assert(sizeof(WalRecordHeader) == 48, "header size must be 48");
+static_assert(offsetof(WalRecordHeader, crc32c) == 40,
+              "crc32c must be preceded by exactly 40 bytes");
+```
+
+**CRC 覆盖范围 = `crc32c` 字段之前的 40 字节 + body**，排除 `crc32c` 自身与
+`padding`。若写成「覆盖整个 header」会自指。第二个 `static_assert` 就是为了
+在字段增删时强制同步此约定。
+
+记录类型（`RecordType`，已定义但仅 BEGIN/UPDATE/COMMIT/NOP 有测试覆盖）：
+
+```cpp
+enum class RecordType : uint32_t {
+    BEGIN = 1, UPDATE = 2, INSERT = 3, DELETE = 4,
+    COMMIT = 10, ABORT = 11, CLR = 12,
+    CHECKPOINT_BEGIN = 20, CHECKPOINT_END = 21,
+    SEGMENT_SWITCH = 30, NOP = 31,
+};
+```
+
+`WalRecord::Make()` 是唯一构造入口（`src/format.cpp`），负责填字段并算 CRC。
+
+### 4.2 段头 `[已实现]`
+
+```cpp
+#pragma pack(push, 1)
+struct SegmentHeader {
+    uint32_t magic;        // kSegmentMagic = 0x5345474D ("SEGM")
+    uint16_t version;
+    uint16_t reserved;
+    uint64_t segment_no;
+    uint64_t start_lsn;
+    uint32_t crc32c;       // 覆盖前 24 字节
+    uint32_t padding;
+};
+#pragma pack(pop)
+static_assert(sizeof(SegmentHeader) == 32, "segment header size must be 32");
+```
+
+段头有两项一致性校验（`scan_segment`，7.2）：CRC 必须匹配，
+且 `hdr.segment_no` 必须与文件名一致。任一不符即拒绝启动——
+段头位翻转或文件被改名/错位都不应被静默接受。
+
+`start_lsn` 在新段创建时写 `kNullLsn`，首条记录写入后用 `pwrite` 回填。
+
+### 4.3 块头 `[未实现]`
+
+`BlockHeader` / `kBlockMagic` 在 `format.h` 中有定义和 `static_assert`，
+但**写入路径完全不写块头**。段文件是裸记录流：
+
+```text
+[SegmentHeader 32B][WalRecordHeader 48B][body]... [WalRecordHeader 48B][body]...
+```
+
+Torn write 检测因此只能依赖记录级 CRC，无法按块界定损坏范围。
+
+### 4.4 CRC32C `[已实现]`
+
+`include/wal/crc32c.h`。**SSE4.2 硬件加速 + slicing-by-8 软件回退**。
+
+无条件使用 `_mm_crc32_u*` 会在不支持 SSE4.2 的 CPU（老旧服务器、部分虚拟机
+屏蔽该特性）上触发 SIGILL。因此做一次运行时特性检测：
+
+```cpp
+inline bool has_sse42() {
+#if defined(__GNUC__) || defined(__clang__)
+    static const bool ok = __builtin_cpu_supports("sse4.2");
+    return ok;
+#elif defined(_MSC_VER)
+    return true;   // MSVC x64 起始终提供 CRC32 指令
+#else
+    return false;
+#endif
+}
+```
+
+两个函数：`crc32c()`（含前后折叠）与 `crc32c_extend()`（增量，入参为
+未折叠的内部状态，初值 `0xFFFFFFFF`）。两条路径必须产生相同结果，由
+`test_crc32c_agreement` 用标准测试向量 `"123456789" -> 0xE3069283` 校验。
+
+> 注意软件回退的 slicing-by-8 实现：每个 8 字节拆成两个 32 位字，
+> 查表索引**必须掩码到 0xFF**。写成 `tbl[0][v >> 24]`（`v` 为 `uint64_t`）
+> 会越界访问——这个缺陷曾导致测试直接段错误。
+
+---
+
+## 五、写入路径
+
+### 5.1 append `[已实现]`
+
+`WalEngine::append`（`src/wal_engine.cpp`）：
+
+1. `allocator_.allocate()` 取 LSN
+2. `WalRecord::Make()` 填头并算 CRC
+3. 序列化为 `header + body` 连续字节（一次堆分配 + 两次 `memcpy`）
+4. 按 `hash(thread_id) % kStripeCount` 选 stripe，`try_push`
+5. `notify_pending()` 唤醒写线程
+
+背压：ring 满时自旋重试。**必须检查写线程是否仍在运行**：
+
+```cpp
+size_t idx = stripe_for_this_thread();
+while (!coordinator_->try_push(idx, lsn, wire)) {
+    if (!coordinator_->running()) {
+        return Result<Lsn>::Err("wal writer stopped; record not accepted");
+    }
+    coordinator_->notify_pending();
+    std::this_thread::yield();
+}
+```
+
+漏掉这个检查，写线程一旦停止（如故障注入触发）就永久挂死调用方——
+ring 再也不会被排空。
+
+### 5.2 事务层 `[未实现]`
+
+以下模式在设计中定义，但 `Transaction` 类不存在：
+
+```cpp
+// 提交路径（示意，未实现）
+Status commit() {
+    Lsn commit_lsn = wal_->append(RecordType::COMMIT, txn_id_, last_lsn_, {});
+    return wal_->flush(commit_lsn);   // 返回前已 fsync
+}
+```
+
+WAL-before-page 规则（数据页刷盘前对应 WAL 必须已持久化）依赖 buffer pool，
+当前无此能力。
+
+### 5.3 组提交 `[已实现]`
+
+`FlushCoordinator::wait_durable`：
+
+```cpp
+Status FlushCoordinator::wait_durable(Lsn target) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    // 三者之一才返回。缺任一条件都会导致 flush() 永久阻塞。
+    waiter_cv_.wait(lock, [&] {
+        return durable_lsn_.load(std::memory_order_acquire) >= target ||
+               error_lsn_.load(std::memory_order_acquire) != kMaxLsn ||
+               !running_;
+    });
+    if (error_lsn_.load(std::memory_order_acquire) != kMaxLsn) {
+        return Status::Err(error_msg_);
+    }
+    return Status::Ok();
+}
+```
+
+谓词必须覆盖三种退出路径：**持久化到位 / 发生错误 / 写线程停机**。
+缺少「写线程停机」会让停机时所有等待者挂死；缺少「发生错误」会让
+写失败后等待者永久阻塞。
+
+多个事务的 COMMIT 合并为一次 `fsync`，显著提升 TPS。
+
+---
+
+## 六、并发架构
+
+### 6.1 无锁环形缓冲区 `[已实现]`
+
+`include/wal/wal_ring_buffer.h`，Vyukov MPSC 有界队列。
+每个 stripe 一个，容量 `kRingCapacity = 1024`，stripe 数 `kStripeCount = 4`。
+
+**槽位 `seq` 必须初始化为自身逻辑索引**：
+
+```cpp
+WalRingBuffer() {
+    for (size_t i = 0; i < Capacity; ++i) {
+        slots_[i].seq.store(i, std::memory_order_relaxed);
+    }
+}
+```
+
+若初始化为 0：`pos=0` 时 `diff = 0 - 0 = 0` 可写，但 `pos=1` 时读到相邻
+槽位的 `seq=0`，`diff = 0 - 1 = -1 < 0` 被误判为「缓冲区满」，
+**第一条之后就再也写不进去**。
+
+配套地，判满用 `pos` 而非 `pos + 1`：
+
+```cpp
+bool try_push(Lsn lsn, const std::vector<std::byte>& data) {
+    uint64_t pos = write_pos_.load(std::memory_order_relaxed);
+    for (;;) {
+        Slot& slot = slots_[pos & mask_];
+        uint64_t seq = slot.seq.load(std::memory_order_acquire);
+        intptr_t diff = static_cast<intptr_t>(seq) -
+                        static_cast<intptr_t>(pos);
+        if (diff == 0) {
+            if (write_pos_.compare_exchange_weak(
+                    pos, pos + 1, std::memory_order_relaxed)) {
+                slot.data = data;
+                slot.lsn = lsn;
+                slot.seq.store(pos + 1, std::memory_order_release);
+                return true;
+            }
+        } else if (diff < 0) {
+            return false;  // 满
+        } else {
+            pos = write_pos_.load(std::memory_order_relaxed);
+        }
+    }
+}
+```
+
+`drain()` 单消费者（写线程独占），遇未发布槽位即 `break`：
+
+```cpp
+size_t drain(std::vector<PendingEntry>& out) {
+    uint64_t rpos = read_pos_.load(std::memory_order_relaxed);
+    uint64_t wpos = write_pos_.load(std::memory_order_acquire);
+    while (rpos < wpos) {
+        Slot& slot = slots_[rpos & mask_];
+        if (slot.seq.load(std::memory_order_acquire) != rpos + 1) break;
+        out.push_back(PendingEntry{slot.lsn, std::move(slot.data)});
+        slot.seq.store(rpos + Capacity, std::memory_order_release);
+        ++rpos;
+    }
+    read_pos_.store(rpos, std::memory_order_release);
+    return ...;
+}
+```
+
+**`drain` 释放槽位**——取出的条目必须由调用方持有，丢弃即永久丢失。
+且 `break` 会在 stripe 内留下空洞，这是 6.3 存在的原因。
+
+### 6.2 stripe 选择 `[已实现]`
+
+```cpp
+static size_t stripe_for_this_thread() {
+    return static_cast<size_t>(
+        std::hash<std::thread::id>{}(std::this_thread::get_id()) % kStripeCount);
+}
+```
+
+哈希分布未做统计验证；`kStripeCount = 4` 与 1024 容量均为固定常量，
+不可配置。
+
+### 6.3 写线程：只写连续前缀 `[已实现]`
+
+这是本实现最关键也最容易写错的部分。
+
+**问题**：`drain()` 遇空洞即 `break`，所以 LSN 6 可能已发布而 LSN 5 尚未。
+若直接写入，段文件内会出现 `...4, 6, ...`，之后补写 5 就变成 `...4, 6, 5...`，
+**破坏「段文件内 LSN 严格递增」这一恢复所依赖的不变量**。
+实测（修复前）4 线程 × 3000 次并发 append 可稳定产生 53 处相邻逆序。
+
+`std::sort` **只保证批次内有序**，批次之间仍会逆序。真正的修法是
+只写从 `next_expected_lsn_` 开始的连续前缀：
+
+```cpp
+drain_all(pending_);                       // pending_ 是成员，非局部变量
+std::sort(pending_.begin(), pending_.end(), by_lsn);
+
+size_t run = 0;
+while (run < pending_.size() &&
+       pending_[run].lsn == next_expected_lsn_ + run) {
+    ++run;
+}
+
+if (run == 0) {
+    // 空洞未填平。等待期间不能持有 mutex_（否则生产者无法推进 try_push）
+    // 用「生产者置位 gap_wakeup_ + 写线程短睡复查」握手
+    for (int i = 0; i < 10 && !gap_wakeup_.load(acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    continue;
+}
+
+size_t appended = 0;
+for (; appended < run; ++appended) {
+    if (!segments_.append(pending_[appended]).ok()) break;  // 失败即中止
+}
+if (appended > 0) next_expected_lsn_ = pending_[appended - 1].lsn + 1;
+pending_.erase(pending_.begin(), pending_.begin() + appended);
+
+segments_.sync();
+durable_lsn_.store(pending_[appended-1].lsn, std::memory_order_release);
+```
+
+正确性依据：LSN 由 `fetch_add(1)` 连续分配，且 `append()` 必会 push 成功
+（自旋重试直到成功），故每个已分配 LSN 最终都会出现，
+`next_expected_lsn_` 起的连续前缀总能被完整取出。
+
+**五条必须遵守的约束**：
+
+1. **`pending_` 必须是成员变量**。`drain()` 释放槽位，局部变量析构即丢数据。
+2. **等待空洞时不能持 `mutex_`**。生产者 `try_push` 路径需要它，
+   持锁等待会死锁。
+3. **`writer_cv_` 谓词必须含 `!retry_batch_.empty()`**。否则写失败后
+   无人再触发 `notify`，重试永不开始，所有 `flush()` 永久阻塞。
+4. **错误发布顺序**：先在锁内写 `error_msg_`，再 `release`-store
+   `error_lsn_`（`report_error()` 封装）。反序会让等待者读到空消息。
+5. **已 append 成功的 LSN 绝不重写**。即使随后 `fsync` 失败，
+   `next_expected_lsn_` 也必须推进——重写会产生重复记录。
+   此时该批处于「是否持久化未知」状态，诚实做法是 `report_error` 让上层决定。
+   重启后 `scan_segment` 要么看到它们（正常），要么当作 torn 尾部截断，
+   两种情况都不产生空洞或重复。
+
+**`durable_lsn_` 不会越过未落盘的 LSN**。这看似是隐患：`append()`
+先 `allocate()` 再 `try_push`，中间若被抢占，更大的 LSN 可能先发布。
+但**只写连续前缀**这一条把它彻底关掉了：
+
+- 写线程只写从 `next_expected_lsn_` 开始的连续前缀，
+  `next_expected_lsn_` 只在对应 LSN 真正写入后才前移
+- 因此 LSN 6 落盘的前提是 LSN 5 已经落盘——否则 5 是个空洞，
+  前缀在 4 处就断了，6 根本不会被写
+- `durable_lsn_` 始终是某条**连续已落盘前缀**的末尾
+
+推论：凡是 `<= durable_lsn_` 的 LSN 都真的在文件里，`flush(小LSN)` 不可能
+误报成功。该性质由 `test_durable_lsn_has_no_gaps` 直接断言，
+并经变异测试确认（把前缀限制改回「整批写入」后该用例会失败）。
+
+### 6.4 k 路归并 `[未实现]`
+
+每个 stripe 内部 LSN 天然单调（`write_pos_` 单调递增），
+故 4 个 stripe 可做 4 路归并（O(n log 4)）替代全量 `std::sort`。
+当前用 `std::sort`，stripe 数少时差距可忽略。
+
+---
+
+## 七、段管理与恢复
+
+### 7.1 段目录 `[已实现]`
+
+段边界由**累计字节数**决定（`WalOptions::segment_capacity`，默认 64MB），
+与 LSN 无关。因为 LSN 是记录序号、无法反推文件偏移，`SegmentManager`
+必须显式维护段目录：
+
+```cpp
+struct SegmentInfo {
+    uint64_t seg_no{0};
+    Lsn first_lsn{kNullLsn};   // 空段为 kNullLsn
+    Lsn last_lsn{kNullLsn};
+    uint64_t valid_bytes{0};   // 含段头的有效字节数
+};
+
+std::vector<SegmentInfo> segments_;   // 按 seg_no 升序，LSN 范围单调不交叠
+```
+
+容量滚动发生在 `append()` 内：
+
+```cpp
+const uint64_t rec_size = sizeof(WalRecordHeader) + rec.body.size();
+// write_off_ > kSegHdrSize 的条件保证单条超大记录仍能写入（独占新段），
+// 否则它永远写不进去
+if (write_off_ > kSegHdrSize && write_off_ + rec_size > segment_capacity_) {
+    const Status st = roll_to_locked(current_seg_ + 1);
+    if (!st.ok()) return st;
+}
+```
+
+新段的 `SegmentHeader::start_lsn` 写 `kNullLsn`，在首条记录写入后
+用 `pwrite` 回填（`patch_segment_start_lsn`）——此时才知道真实的首 LSN。
+
+**目录条目必须按 `seg_no` 定位**（`index_of_segment_locked`），不能用
+`current_index_locked()`：后者按 `current_seg_` 查找，而 `current_seg_`
+在切换完成前仍是「上一段」，`open()` 首次进入时更是默认值 0。
+用错会把扫描结果写进别的段目录项——这个 bug 曾导致重开后段目录整体错位、
+跨段扫描漏掉 59 条记录。
+
+`open()` 做两项一致性校验，任一不通过即**拒绝启动**：
+
+| 校验 | 错误信息 | 为什么必须失败 |
+|------|---------|--------------|
+| 段号连续 | `segment sequence gap` | 缺口意味着数据缺失，不能当作「中间没有数据」 |
+| 段间 LSN 不交叠 | `segment LSN overlap` | 段内 LSN 递增是恢复扫描的前提 |
+
+第三项（段头 `segment_no` 与文件名一致）在 `scan_segment` 内校验，见 7.2。
+
+### 7.1.1 段目录清单 `[已实现]`
+
+段目录若每次 `open()` 都靠扫描全部段文件重建，启动成本是 O(整个 WAL)。
+清单把**已关闭段**的 `(seg_no, first_lsn, last_lsn, valid_bytes)` 落盘，
+使 `open()` 只需读清单 + 扫最后一个段。
+
+`include/wal/manifest.h`，append-only 格式：
+
+```text
+[ManifestHeader 24B][ManifestEntry 40B][ManifestEntry 40B]...
+```
+
+逐条 CRC（而非整份 CRC）使追加为 O(1)，且损坏只影响单条。
+清单**只覆盖已关闭段**——当前段永远重扫，因为它可能留有 torn 尾部。
+
+**关键性质：清单是缓存，不是真相。段文件才是真相。**
+
+| 情形 | 处理 |
+|------|------|
+| 清单不存在 / magic 不符 / 尾部损坏 | 静默回退全量扫描 |
+| 清单条目数或 `seg_no` 与目录不符 | 静默回退全量扫描 |
+| **清单列出某段、文件却不在** | **拒绝启动**——这是数据缺失，不能回退 |
+| 清单写失败 | 置 `manifest_broken_`，本次会话不再信任磁盘清单 |
+
+崩溃安全性由写入顺序保证：
+
+```
+fsync(旧段) → 追加清单条目 → fsync(清单) → 创建新段
+```
+
+崩溃在任一步之间，清单只会**落后于**目录（→ open 回退全量扫描，安全），
+绝不会出现「清单说有、文件却没有」的情况——因为条目只在段数据已 fsync
+之后才追加。
+
+`open()` 结束时调用 `rewrite_manifest_locked()` 自愈：把已关闭段的条目
+一次性写齐，使下次 open 只需 O(段数)。`truncate()` 删段后也必须重写，
+否则清单里多出的已删段会让下次 open 误判为数据缺失。
+
+`manifest_rewrite()` 走「写临时文件 + rename」，避免写到一半留下不可用清单。
+
+### 7.2 段扫描：区分 torn write 与真实损坏 `[已实现]`
+
+`src/segment_manager.cpp::scan_segment`。**这是静默数据丢失的主要防线。**
+
+| 情形 | 判据 | 处理 |
+|------|------|------|
+| torn write（合法） | 记录声明长度超出文件末尾，或**末条**记录 CRC 失败 | 静默截断到最后合法记录 |
+| 真实损坏 | 文件**中部** magic 不符或 CRC 失败 | **拒绝启动**，返回错误 |
+
+```cpp
+if (rh.magic != kRecordMagic) {
+    res.error = "record magic mismatch at offset " + ...;   // 报错
+    break;
+}
+if (off + total > fsize) break;              // 尾部不完整 → 合法
+
+if (!verify_record(rh, body)) {
+    if (off + total >= fsize) break;         // 末条失败 → 合法 torn write
+    res.error = "CRC mismatch at offset " + ...;  // 中部失败 → 真实损坏
+    break;
+}
+```
+
+**若不区分这两类**，文件中段的位翻转会被当作 torn write 静默截断，
+直接丢弃已提交事务的数据。
+
+扫描同时收集首/末 LSN 与稀疏索引，一次扫描完成定位。
+**历史段也会被扫描**（全量回退路径需要），故历史段损坏同样会拒绝启动。
+
+### 7.3 read_range：段缺失与损坏都必须报错 `[已实现]`
+
+段丢失（磁盘故障 / 误删）是真实的数据缺失，**绝不能 `continue` 跳过**：
+
+```cpp
+const int rfd = io::open_rd(path.c_str());
+if (rfd < 0) {
+    return Result<std::vector<WalRecord>>::Err("segment missing: " + path);
+}
+```
+
+**读到的记录校验失败时必须报错，而不是 `break` 后返回残缺结果。**
+这条在清单路径下尤其关键：`open()` 不再扫描历史段（清单是缓存），
+历史段的损坏只有在这里才可能被发现。若读路径只是静默停止并返回
+`Status::Ok()`，恢复逻辑会拿到残缺日志而毫无察觉。
+
+判据与 `scan_segment` 相同，但**只有当前段允许 torn write**：
+
+| 情形 | 当前段 | 历史段 |
+|------|--------|--------|
+| 记录头不完整 | 合法，停止 | **报错** |
+| magic 不符且位于尾部 | 合法，停止 | **报错** |
+| 记录截断 | 合法，停止 | **报错** |
+| CRC 失败且是最后一条 | 合法，停止 | **报错** |
+| 其余 | **报错** | **报错** |
+
+历史段已关闭并 fsync，其任何一条记录读不出来都是真实损坏——
+把它当作 torn write 丢掉就是静默丢已提交数据。回归测试
+`test_read_path_reports_corruption`。
+
+遍历时利用段目录的有序性剪枝：`last_lsn < start` 的段跳过，
+`first_lsn >= end` 的段直接退出。
+
+### 7.4 稀疏 LSN 索引 `[已实现]`
+
+两套索引，作用对象不同：
+
+| | 当前段 | 历史段 |
+|---|---|---|
+| 载体 | 内存 `SegmentManager::index_`（`std::map<Lsn, uint64_t>`） | 边车文件 `<seg>.idx` |
+| 何时建立 | 追加时增量维护 | 段滚动时落盘 / `open()` 全量扫描后补写 |
+| 生命周期 | 进程内存 | 与段文件同生共死 |
+
+采样间隔都是 `kIndexStride = 256` 条记录一个 `(LSN → 记录起始偏移)` 检查点。
+`read_range` 用 `seg_index_seek` 二分找到 ≤ 目标 LSN 的最后一个检查点，
+seek 到那里再向前线性扫最多 256 条。
+
+**为什么需要历史段索引**：Undo 沿 `prev_lsn` 链做**随机点查**
+（`scan(cur, cur+1)` 一次一条）。Analysis 的 `verify_txn_chains`、
+`find_last_checkpoint` 也是点查。没有历史段索引时，重启后在 64MB 段里找
+一条记录要读几万个 header，恢复时间随段大小线性增长。当前段的内存索引在
+重启后就丢了，所以问题只在「重启后」暴露。
+
+#### 7.4.1 索引是缓存，不是真相
+
+段文件才是真相。因此索引**任何**问题都不得变成读错误：
+
+| 情况 | 处理 |
+|---|---|
+| 边车缺失 / 损坏 / 版本不符 / 段号不匹配 | 回退从段首扫 |
+| 条目区 CRC 失配 | 回退从段首扫 |
+| 文件长度与 `entry_count` 不符（截断） | 回退从段首扫 |
+| seek 得到的偏移越界 | 夹到 `[段首, valid_bytes)` |
+
+索引错误最多让恢复变慢，绝不能让它让恢复失败或读到错误位置。这与 manifest
+的定位一致（7.1）：**能重建的东西都可以是缓存**。
+
+`hist_index_locked()` 对「查不到索引」的段记一个空条目，避免同一段每次读都
+重试读文件。
+
+#### 7.4.2 索引偏移只属于它所在的那一段
+
+跨段范围读时，**只有第一个相交的历史段**能用索引前移起点，后续段必须各自从
+段首开始。
+
+这是实测踩到的坑：最初把某一段算出的偏移套用到循环里**每一个**非当前段，
+结果段 2、段 3 拿到了段 1 的偏移，seek 到记录中间，报出
+`record magic mismatch at offset 35506`——一个看似数据损坏、实为用错索引的
+错误。修正方式是让偏移带上它所属的 `seg_no`，读循环里比对后才使用。
+
+#### 7.4.3 truncate 必须让索引失效
+
+截断会改变边界段内后续记录的偏移，边车索引随即指向已删除的区域。必须删除
+边界段与被删各段的边车，并清掉内存缓存。代价是该段下次读退化为从段首扫。
+
+#### 7.4.4 读放大统计
+
+`WalEngine::read_stats()` 给出 `hist_index_hits` / `hist_index_misses`。
+
+计数必须打在「**真正使用**索引偏移」的位置，不能打在「找到了索引」的位置——
+后者会把「算出偏移但没用它」也算作命中，指标就成了自欺。这个错误实际发生过
+两次（先在找到索引处自增，后在分支内自增而 `off` 未被使用）。
+
+这个指标也是唯一能验证「索引真的被用上了」的观测点：索引是**性能**优化，
+禁用它不改变任何返回值，正确性测试全都发现不了。
+
+#### 7.4.5 已知限制
+
+- 边车与段文件不在同一事务里更新。段已 fsync 但边车未写时崩溃 → 该段退化为
+  全扫，正确但慢。绝不反过来（边车先于段数据落盘）——那会让索引指向尚未
+  持久的偏移。故滚动时的顺序是 `fsync(段) → 写边车`。
+- 索引只覆盖 `LSN → 偏移`，没有反向的「偏移 → LSN」。按偏移定位（如备份
+  工具、页级校验）仍需扫描。
+- `hist_index_` 无上限：段被大量创建又截断时缓存会累积。当前规模（单进程、
+  单目录独占）下不构成问题，跨重启即清空。
+### 7.5 truncate `[已实现]`
+
+`truncate(lsn)` 移除所有 `lsn >=` 给定值的记录，跨段生效。
+
+**核心规则：保留「边界段」，而不是「当前段」。**
+
+1. 找出第一个 `last_lsn >= lsn` 的段 `boundary`——它自身保留（只截尾部），
+   其后所有整段删除
+2. 关闭当前 fd，删除 `[boundary+1, end]` 的文件（**含当前段**，
+   因为截断点落在历史段时当前段整段都在删除范围内）
+3. 目录裁到 `[0, boundary]`
+4. 打开边界段作为新的当前段，定位 lsn 边界并截断
+5. `reindex_current()` + `rewrite_manifest_locked()`
+
+**为什么不能保留当前段**：截断点落在历史段时，边界段与当前段之间
+会有若干段被删除。保留当前段就会在它们之间留下**无法填补的段号缺口**，
+`open()` 的段号连续性校验随即失败——引擎永久拒绝启动。
+正确做法是让边界段成为新的当前段。回归测试 `test_truncate_removes_segments_cleanly`。
+
+截断后必须调用 `reindex_current()` 同步 `file_end_lsn_`：
+否则 `recover()` 会用陈旧末尾重置 LSN 分配器，**已截断的 LSN 被重新分配**，
+文件中出现重复 LSN。回归测试 `test_no_lsn_reuse_after_truncate`。
+
+### 7.6 open / recover `[已实现]`
+
+```cpp
+Status WalEngine::open() {
+    if (coordinator_) return Status::Err("engine already open");
+    Status st = segments_.open();
+    if (!st.ok()) return st;
+
+    // LSN 分配器必须接在文件末尾之后
+    const Lsn end = segments_.file_end_lsn();
+    allocator_.reset(end == kNullLsn ? 1 : end + 1);
+
+    coordinator_ = std::make_unique<FlushCoordinator>(segments_);
+    st = coordinator_->start();
+    if (!st.ok()) { coordinator_.reset(); return st; }
+    return Status::Ok();
+}
+```
+
+**`open()` 重置分配器不是可选优化，而是正确性要求。**
+写线程的 `next_expected_lsn_` 取自 `segments_.file_end_lsn_`。
+若分配器仍从 1 开始，两者永不相遇：写线程死等一个永远不会出现的 LSN，
+ring 很快填满，`append()` 的背压自旋就**永久挂起**。
+`recover()` 里也做同样的重置，两处必须一致。
+回归测试 `test_reopen_then_append`——原有测试全部避开了这个路径
+（要么用空目录，要么先调 `recover()`），由模糊测试发现。
+
+`start()` 必须重置 `durable_lsn_` / `error_lsn_` / `error_msg_` /
+`next_expected_lsn_`——`recover()` 复用同一 coordinator，旧的
+`durable_lsn_` 属于上一段历史，不重置则 `flush()` 会对未验证的新状态
+立即返回 OK。
+
+`recover()` 先 `stop_and_join()` 再 `segments_.open()`，避免与写线程
+竞争 fd；最后 `start()` 重新拉起服务。
+
+`open()` 失败时必须 `coordinator_.reset()`，否则后续 `open()` 会被
+防重入检查永久拒绝。
+
+### 7.6.1 段滚动中途崩溃留下的空段 `[已实现]`
+
+`roll_to_locked` 的顺序是：创建新段文件 → 给**旧段**补清单 → 写新段头 → fsync。
+在「创建文件」与「写段头」之间崩溃，磁盘上就多出一个**比段头还短**的
+`0000000000000001.wal`。
+
+这**不是磁盘损坏**：
+
+- 记录只能在段头写完之后才追加（`write_off_` 从 `kSegHdrSize` 起），所以短文件
+  必然不含任何记录；
+- 文件不会因为崩溃而变短，所以「短」只可能是「没写完」。
+
+但 `scan_segment` 原本只认「段头 magic/CRC 正确」或「报错」，于是一个正常中间态
+被判成 `segment header invalid` → `open()` 失败 → **一次滚动中的崩溃就让 WAL 永久
+锁死**。崩溃恰恰最容易聚集在这种低频事件上，所以这不是理论风险。
+
+处理方式：
+
+| 层 | 做法 |
+|---|---|
+| `scan_segment` | 文件短于段头 ⇒ 返回「空段」+ `truncated_header` 标记，不报错 |
+| `open()` 目录扫描 | `truncated_header` 的段**必须是最新的**；否则拒绝（段目录不可信） |
+| `roll_to_locked` | 打开后发现文件短于段头 ⇒ 按「新建」处理，重写段头 |
+
+最后一条尤其关键：少了它，下一条记录会写到 offset 0，**把段头覆盖掉**，这个段
+在下次 `open()` 时就会被判为损坏。
+
+#### 7.6.2 空的新段不得让 LSN 从头开始
+
+上一条修好后暴露出一个**既有**缺陷。当前段为空（刚滚动过来、或上面那种崩溃残留
+段）时 `file_end_lsn_` 是 `kNullLsn`，而它同时被当作「日志的末尾 LSN」：
+
+- `WalEngine::recover()` 返回 0 → LSN 分配器从 1 重新开始；
+- 下一条记录拿到 **LSN 1**，与崩溃前的记录撞号。
+
+LSN 撞号会直接毁掉整份日志——`prev_lsn` 链、Redo 的幂等判定（`page_lsn < rec.lsn`）、
+Undo 起点全部失效——**且没有任何错误信号**。
+
+所以 `roll_to_locked` 收尾时：当前段为空（`file_end_lsn_ == kNullLsn`）就把末尾 LSN
+取上一段的 `last_lsn`。这条对「滚动后尚未追加任何记录」的正常状态同样正确。
+
+#### 测试
+
+`tests/recovery_test.cpp` 的 `empty_rolled_segment_recovers`：手写一个 0 字节的
+`0000000000000001.wal` 模拟滚动中途崩溃，验证
+
+1. `open()` 成功；
+2. 崩溃前的 5 条记录一条不少、末条 LSN 不变；
+3. 能继续追加，且**新 LSN > 崩溃前末条 LSN**（防 LSN 复用）；
+4. 再次 `open()` 仍成功、仍读到 6 条（证明段头被正确重建而非被覆盖）。
+
+变异测试：去掉「空段时取上一段 last_lsn」这一行 → 第 3 条失败，实际 LSN 为 1。
+
+### 7.6.3 `truncate` 必须同时停写线程并回退分配器 `[已实现]`
+
+`truncate` 改两件事：砍掉文件尾、让 LSN 从截断点重新开始。这两件事**都影响正在
+运行的写线程**，而 `WalEngine::truncate` 原本只是转调 `SegmentManager::truncate`
+—— 于是同进程内 `truncate` + 追加会产生两处缺陷。
+
+**其一：LSN 分配器不回退 ⇒ 日志中间出现永远补不上的空洞。**
+
+```
+截断前末条 = 44，truncate(45) 删掉 45..60
+追加        → 分配器仍给 61
+磁盘上      → 1..44, 61        ← 45..60 永远不会有
+```
+
+`durable_lsn` 的语义是**连续已落盘前缀**的末尾。中间缺 15 条就到不了 61，于是
+此后每次 `flush()` 都在等一个永远不会到来的 LSN —— **永久挂起，无任何报错**。
+（实测中 `flush` 偶尔还能通过，是因为写线程把 61 写出去了；空洞本身仍是错的，
+LSN 撞号风险依然存在。）
+
+**其二：写线程仍拿着旧的 `next_expected_lsn_`。**
+
+写线程按 LSN 连续前缀消费，记着自己的 `next_expected_lsn_`。截断后分配器重新
+发号，两边对不上 → 写线程等一个永远不会来的 LSN → 它连 `stop_and_join()` 都
+收不回来，于是后续的 `open()` / `recover()` **永久挂起**（本轮实测：整个恢复
+测试进程卡死）。
+
+修法与 `recover()` 同一套生命周期：
+
+```
+1. coordinator_->stop_and_join()   ← 先停写线程
+2. segments_.truncate(lsn)
+3. allocator_.reset(file_end_lsn() + 1)
+4. coordinator_->start()
+```
+
+第 2 步失败时**不**重启写线程：段状态已不可信，让它继续跑比明确停用更危险，
+调用方应把引擎视为已关闭。
+
+配套还需 `reindex_current()` 具备与 7.6.2 相同的回退：截断点正好是当前段第一
+条记录时当前段被清空，而 `reindex_current()` 只扫当前段，`file_end_lsn_` 会停在 0。
+
+#### 测试为什么不能用「挂起」当失败信号
+
+挂起的后果是整个测试进程卡死，CI 上只看到一个超时 job，看不到原因。因此
+`test_truncate_then_append_must_not_gap` 分两层：
+
+| 层 | 手段 | 作用 |
+|---|---|---|
+| 确定性根因断言 | `truncate(cut)` 后下一条记录必须拿到 `cut` | 不需要任何等待，直接指出「分配器没回退」 |
+| 有界 flush | detached 线程 + 5 秒等待 | 兜住其它可能的空洞成因 |
+| 静态检查 | 读全部段文件验证 LSN 连续 | 不依赖运行时行为 |
+
+检测到挂起后必须**故意泄漏引擎**再返回：挂起时写线程正卡在等一个永远不会来的
+LSN 上，析构会走 `stop_and_join()`，而那个线程永远等不到空洞被填平 —— 于是连
+「报告失败」这一步都会变成卡死。泄漏是这里唯一能让失败信息真正打出来的办法。
+
+### 7.7 ARIES Analysis `[部分实现]`
+
+`include/wal/analysis.h`、`src/analysis.cpp`。Analysis 从日志重建 ATT。
+
+```cpp
+enum class TxnStatus : uint8_t { kActive, kCommitted, kAborted };
+
+struct TxnState {
+    Lsn first_lsn{kNullLsn};    // BEGIN 的 LSN
+    Lsn last_lsn{kNullLsn};     // 最后一条日志的 LSN（Undo 起点）
+    Lsn commit_lsn{kNullLsn};   // COMMIT/ABORT 的 LSN
+    TxnStatus status{TxnStatus::kActive};
+};
+
+struct AnalysisResult {
+    std::unordered_map<uint64_t, TxnState> active_txns;  // ATT
+    std::vector<Lsn> commit_lsns;
+    Lsn max_lsn{kNullLsn};        // Undo 起点 = max-recLSN
+    uint64_t records_scanned{0};
+    uint64_t n_begin, n_update, n_commit, n_abort, n_clr, n_other;
+    uint64_t broken_chains{0};    // prev_lsn 链断裂计数
+};
+
+AnalysisResult analyze(WalEngine& wal, Lsn start_lsn, Lsn end_lsn);
+Status verify_txn_chains(WalEngine& wal, Lsn start_lsn, Lsn end_lsn);
+```
+
+**ATT 只含崩溃瞬间仍在进行的事务**。COMMIT/ABORT 后立即从 ATT 移除，
+其 COMMIT LSN 记入 `commit_lsns` 供 Redo 界定范围。CLR 视为事务的最后一条日志
+（Undo 阶段据此跳过）。
+
+`max_lsn` 是所有活跃事务 `last_lsn` 的**最大值**（ARIES 的 max-recLSN），
+不是最小值——Undo 从这里起步才能覆盖所有需要回滚的记录。
+
+#### 三条必须遵守的语义
+
+**1. 绝不臆造事务状态。** 事务的第一条可见记录不是 BEGIN 时（Analysis 从
+检查点 LSN 起扫，而事务的 BEGIN 早于该点），**不得**用 `operator[]` 凭空创建
+`first_lsn = kNullLsn` 的条目：
+
+```cpp
+// 正确
+auto it = result.active_txns.find(txn);
+if (it == result.active_txns.end()) {
+    ++result.broken_chains;      // 计入，让调用方知道日志不完整
+    chain_broken[txn] = true;
+    continue;                    // 跳过，不入 ATT
+}
+// 错误：Undo 会从 kNullLsn 起步，等于什么都不回滚 —— 静默丢未提交数据
+result.active_txns[txn] = TxnState{};
+```
+
+变异测试确认：把这里改回 `operator[]`，`test_missing_begin_not_fabricated`
+与模糊测试立即失败。
+
+**2. DPT 尚未实现，且不可用近似替代。** DPT 的 `rec_lsn` 必须来自 buffer pool
+刷页时写回的 needs-redo 标记（`begin_checkpoint` 与 `end_checkpoint` 之间）。
+在 buffer pool 存在之前无法正确推导——用「页首次被修改的 LSN」之类的近似会让
+`redo_start_lsn` 偏小（浪费 I/O）或偏大（漏 redo 直接丢数据）。宁可显式标记未实现。
+
+**3. `prev_lsn` 链校验成本近零，应顺带做。** 每条记录的 `prev_lsn` 必须等于
+同事务上一条的 LSN。这能在 Redo 之前发现日志不完整。CLR 的 `prev_lsn` 被重载为
+`undo_next_lsn`，其校验需在 Undo 阶段单独处理。
+
+### 7.8 最小页缓存 `[已实现]`
+
+`include/wal/buffer_pool.h`、`src/buffer_pool.cpp`。Redo / Undo / DPT /
+WAL-before-page 四项都依赖它，因此先落地一个最小可用版本：固定尺寸页帧 +
+pin/unpin + 脏页追踪 + 刷盘。**刻意不做完整 buffer pool**——没有 clock
+sweep、没有 victim list 择优、没有多缓冲池。
+
+```cpp
+constexpr uint32_t kPageSize = 4096;
+
+struct Page {
+    PageId id;
+    std::vector<std::byte> data;   // 恰好 kPageSize 字节
+    Lsn page_lsn{kNullLsn};        // 已应用到本页的最大 LSN
+    bool dirty{false};
+    Lsn rec_lsn{kNullLsn};         // 首次变脏时的 LSN = DPT 的 recLSN
+    uint32_t pin_count{0};
+};
+```
+
+持久化后端是 `PageStore` 抽象，提供 `FilePageStore`（第 id 页位于
+`id * kPageSize`）与测试用的内存实现。
+
+#### WAL-before-page 是结构性强制，不是文档约定
+
+```cpp
+Result<FlushResult> BufferPool::flush_dirty(WalEngine& wal) {
+    // 1. 收集脏页，算出需要的 WAL 位置
+    Lsn needed_wal = 所有脏页的 page_lsn 的最大值;
+    if (needed_wal != kNullLsn) {
+        const Status st = wal.flush(needed_wal);   // ← 强制
+        if (!st.ok()) return Err(...);             // 失败则一张页都不写
+    }
+    // 2. 写页
+}
+```
+
+**调用方无法通过本接口写出「页已落盘但对应 WAL 未落盘」的状态。**
+其代价是：若 `page_lsn` 指向一条根本不存在的日志记录（调用方先标脏、
+后写日志），`flush` 会永久等待。这是规则的正确推论，不是缺陷——
+所以调用方**必须先写日志再标脏**。
+
+变异测试确认：禁用这段 flush 后，
+`test_wal_before_page` 与 `test_no_page_write_when_wal_cannot_sync`
+共 5 处断言失败。
+
+#### recLSN 必须在首次变脏时捕获
+
+```cpp
+if (!p.dirty) {
+    // 此刻捕获。若等到刷盘前才捕获，DPT 会漏掉本页，恢复将跳过它。
+    if (p.rec_lsn == kNullLsn) p.rec_lsn = lsn;
+    p.dirty = true;
+}
+if (lsn > p.page_lsn) p.page_lsn = lsn;   // page_lsn 取单调最大值
+```
+
+这解决了 §7.7 指出的 DPT 缺口：Analysis 需要的
+`recLSN = 首次变脏时的 LSN` 现在有确切来源，`FlushResult::rec_lsns`
+即 DPT 内容（`FlushResult::rec_lsns` 已实现返回）。
+
+#### 驱逐策略：只驱逐干净的未 pin 页
+
+容量不足时反复驱逐 `pin_count == 0 && !dirty` 的页。两者都不满足就
+**返回错误而非等待**：
+
+- 驱逐脏页 = 丢数据
+- 驱逐被 pin 的页 = 破坏调用方持有的指针
+
+等待会把容量问题变成难以诊断的挂起。
+
+### 7.9 ARIES Redo / Undo `[部分实现]`
+
+`include/wal/redo.h`、`src/redo.cpp`，测试 `tests/redo_test.cpp`（11 个用例）。
+数据类记录的 body 格式见 `include/wal/data_record.h`：**同时记录
+before-image 与 after-image**——只有新值的日志无法 Undo。
+
+Redo 的幂等条件是 `page->page_lsn() < rec.lsn`（`Page::page_lsn` 已就位）。
+
+#### 7.9.1 三条必须同时成立的不变量
+
+```
+(1) redo 起点 = min{DPT 中所有 recLSN}
+(2) undo 起点 = max{所有活跃事务 last_lsn}     ← §7.7 的 max-recLSN
+(3) page_lsn 单调推进：任何「应用到页」都设 page_lsn = 该动作日志的 LSN
+```
+
+(3) 是前两条能生效的基础。关键细节：**回滚时 `page_lsn` 必须设为新写 CLR 的
+LSN，而不是原记录的 LSN**。设成原记录 LSN 会导致后续 Redo 重放到那条 CLR 时
+因 `page_lsn < clr.lsn` 而把刚撤销的改动又应用一遍——undo 被静默反转。
+
+#### 7.9.2 CLR 的 Redo 语义：必须重放 before-image
+
+CLR 记录的是**已完成的回滚动作**。因此重放 CLR 时要应用它的 before-image
+（即那个回滚动作本身），而不是 after-image。写成 after-image 会把已撤销的
+修改重新应用回去。这是 ARIES 实现里最容易搞反的一处。
+
+#### 7.9.3 CLR 必须先写、后改页
+
+```cpp
+const Lsn clr_lsn = wal.append(CLR, txn, undo_next, rec.body);  // 先写日志
+apply_change(pool, change, clr_lsn, /*undo_action=*/true);       // 再改页
+```
+
+于是 `page_lsn == clr_lsn`，`flush_dirty` 会把 WAL 刷到 CLR 的位置才写页——
+**CLR 的持久化由此被 WAL-before-page 自动保证**，不需要额外的 fsync 逻辑。
+顺序反了（先改页后写 CLR）就会给 CLR 造出一个它本不该有的 WAL-before-page
+漏洞。
+
+#### 7.9.4 页的持久化：`PageStore::sync()`
+
+`write()` 返回只说明数据进了 OS 页缓存。若 `flush_dirty` 在 write 之后不
+sync 就把页标成干净，「干净」的含义就退化成「已交给内核」——恢复时会把这些页
+当成无需 redo，静默丢数据。所以 `PageStore` 有独立的 `sync()`，
+且 `flush_dirty` 分两阶段：**写全部页 → sync → 才统一标干净**。sync 失败则
+全部保持脏页，下次重试。
+
+#### 7.9.5 flush_dirty 的并发复核
+
+`flush_dirty` 采集脏页后**释放锁**去刷 WAL。这期间别的线程可能把某页的
+`page_lsn` 推到更高。若直接写，页上的 page_lsn 就超过了已持久化的 WAL 位置——
+WAL-before-page 恰好在「结构性强制」的函数内部被违反，比不做强制更糟。
+因此重新加锁后**逐页复核** `page_lsn <= durable_lsn`，不满足则重试；
+连续 8 次仍不满足即报错并保持脏页（死循环会把负载问题伪装成挂起）。
+
+#### 7.9.6 Undo 的遍历语义
+
+按 `last_lsn` 降序处理各事务（max-recLSN 起步，倒着走），使同一事务的逆操作
+顺序与原操作顺序相反。沿 `prev_lsn` 链回退时：
+
+- 遇到 CLR → 该段已回滚过，直接跳到它的 `undo_next_lsn`（不重复回滚）
+- 遇到 COMMIT/ABORT → 活跃事务不该走到这里，报错（日志与 Analysis 不一致）
+- 链上记录不存在 → 报错，不静默跳过
+- 全部回滚完为每个事务写 ABORT，最后 `flush_dirty` 让回滚落盘
+
+#### 7.9.7 未解决的问题
+
+- `prev_lsn` 在 CLR 中复用为 `undo_next_lsn`，靠 `type` 区分——
+  header 应有独立字段。当前靠类型判断，可读性差。
+- 恢复期再次崩溃会丢失 undo 进度（ATT 仅在内存），需周期性落盘
+  （checkpoint 未实现）。
+- `read_range` 对历史段无索引（7.4），Undo 的随机点查会是 O(段大小)。
+  这是**现在做历史段索引的实际理由**——Analysis、页缓存、Redo/Undo
+  都已落地，Undo 才真正需要它。
+- **变长更新未支持**：UPDATE 的 old_value 与 new_value 必须等长。Undo 是按
+  字节区间拷贝 before-image 回页上，**无法把区间缩短**——实测
+  `old="keep"(4) → new="dirty"(5)` 回滚后得到 `keepy`，尾部残留一个字节。
+  格式本身允许长度不同，但 `validate_update_lengths()` 在 redo/undo 入口处
+  显式拒绝并报错，不留到恢复时产生残留。变长更新需要额外的区间截断元数据。
+- 行级 DELETE 语义未定义：after-image 为空时本实现不截断页内容。
+- 并行 Redo：按 `page_id` 分片，但必须定义页 latch 获取顺序以防死锁，
+  并说明 redo 期间是否允许新事务写入（会破坏 truncate 前提）。
+### 7.10 事务层 `[已实现]`
+
+`include/wal/transaction.h`、`src/transaction.cpp`，测试
+`tests/transaction_test.cpp`（12 个用例）。
+
+#### 7.10.1 顺序保证：调用方没有别的路径
+
+`flush_dirty` 早已把 WAL-before-page 强制住，但它管不了**调用方是否先标脏、
+后写日志**——那种情况下 `flush_dirty` 会永久等待（它会等一条不存在的日志
+记录）。那是挂起风险，不是数据损坏，但同样不可接受。
+
+`Transaction::update()` 消除这个顺序依赖：
+
+```cpp
+const Result<Lsn> lsn = wal_.append(UPDATE, txn_id_, last_lsn_, body);
+if (!lsn.ok()) return Err(...);          // 日志失败 → 页完全不动
+apply_change(pool_, c, lsn.value(), false);
+```
+
+所有更新都必须经由 `update()`，内部保证「append 日志 → 应用到页」。
+没有第二条路径能改页。
+
+#### 7.10.2 commit 必须已持久化才返回
+
+```cpp
+append(COMMIT, ...);
+wal_.flush(last_lsn_);   // ← 少这一行，「提交成功」就是谎言
+```
+
+调用方拿到「提交成功」就必须能在崩溃后看到这次提交。变异测试确认：去掉
+这一行后 3 条断言失败。
+
+#### 7.10.3 析构未提交事务必须回滚
+
+析构一个仍在 running 的事务等于静默放弃。若不回滚，未提交的改动会一直留在
+页缓存里，最终被某个**无关的** `flush_dirty` 刷盘——把「放弃」变成「提交」。
+
+析构函数不能返回错误，所以只能尽力而为。这是 API 层面的取舍：正常路径应
+显式 commit 或 abort，析构回滚只是兜底。
+
+#### 7.10.4 scan() 只能看到已持久化的记录
+
+`scan()` 读的是段文件，而 `append()` 只是把记录推进 ring buffer。所以遍历
+`prev_lsn` 链之前**必须先 flush 到链尾**，否则会得到
+`record missing at lsn N`——一条刚写下的记录对自己的遍历不可见。
+
+`Transaction::abort()` 因此在回滚前显式 flush。这同时满足一个更强的要求：
+回滚必须基于已持久化的日志，否则「回滚失败」与「崩溃」无法区分。
+
+#### 7.10.5 运行时 abort 与恢复期 Undo 的差异
+
+两者共用 `undo_transaction()`，但有一个**必须显式区分**的参数
+`skip_past_clr`：
+
+| | `skip_past_clr` | 理由 |
+|---|---|---|
+| 恢复期 Undo | `true` | 链上可能有上次崩溃留下的半截回滚，要跳到 `undo_next` 继续做完 |
+| 运行时 abort | `false` | 链上的 CLR 都是本次运行内写的；跳转会把更早、已正确回滚过的记录再回滚一遍，**把正确旧值覆盖成更旧的旧值** |
+
+写成两份实现迟早会各自漂移，届时 abort 的语义就会与恢复不一致。
+
+#### 7.10.6 ABORT 的持久化必须显式做
+
+`flush_dirty` 只保证 WAL 刷到 `max page_lsn`，而 `page_lsn` 是各 CLR 的 LSN。
+ABORT 追加在所有 CLR 之后，LSN 更大，**不会被 `flush_dirty` 覆盖**。
+
+少这一步的后果：`abort()` 返回「已回滚」但 ABORT 尚未落盘。此时崩溃，恢复期
+Analysis 会认为该事务仍然活跃并重做一遍回滚。回滚本身幂等所以不损坏数据，
+但「abort 已完成」这个承诺是假的。因此 `abort()` 与 `undo()` 都显式
+`flush(abort_lsn)`。
+
+#### 7.10.7 ABORT 的 prev_lsn 必须指向最后一条 CLR
+
+回滚期间追加了若干 CLR，所以该事务的最后一条日志是最后一条 CLR，不是回滚
+前的 `last_lsn`。用后者会让 `verify_txn_chains` 把这次正常回滚误判为链断裂。
+
+同理，`analyze()` / `verify_txn_chains()` **必须把 CLR 排除在链校验之外**——
+CLR 的 `prev_lsn` 复用为 `undo_next_lsn`，不是「上一条日志的 LSN」。曾因
+漏掉这一豁免导致：CLR 被判链断裂 → `chain_broken` 置位 → 紧随的 ABORT 被
+跳过 → 事务永远留在 ATT → 恢复时反复回滚。
+
+### 7.10.8 活跃事务表（ATT 的运行期来源）`[已实现]`
+
+`include/wal/txn_registry.h`、`src/txn_registry.cpp`，测试
+`tests/transaction_test.cpp`（`registry_lifecycle`）、
+`tests/checkpoint_test.cpp`（`checkpoint_records_running_txn`、
+`checkpoint_with_committed_txn_not_undone`）。
+
+检查点的 ATT 必须回答一个问题：**崩溃瞬间哪些事务还在进行**。答错的后果
+是静默的数据泄漏，而不是「多扫一点日志」：
+
+```
+事务 T 的 BEGIN 早于检查点
+  → 检查点之后的增量 Analysis 看不到 T
+  → 若检查点的 ATT 里也没有 T，恢复认为「没有活跃事务」
+  → Redo 之后不 Undo
+  → T 的未提交改动留在页上，变成可见数据
+```
+
+调用方自己维护一份列表是不够的：漏登记的路径（直接 `wal.append`、异常路径、
+漏改的分支）不会有任何编译期或运行期信号，而后果是未提交数据上盘。所以
+`Transaction` 自动维护这张表：
+
+| 时机 | 操作 |
+|---|---|
+| `begin()` 成功 append 后 | `add(txn_id, first_lsn)` |
+| 每次 `update()` append 后 | `touch(txn_id, last_lsn)` |
+| `commit()` / `abort()` | `remove(txn_id)` |
+| 析构（兜底） | `remove(txn_id)` |
+| `WalEngine` 析构 | `clear()` |
+
+#### 每引擎一份，而不是进程全局单例
+
+`WalEngine::txn_registry()` 返回本引擎的表。两个理由，都是正确性而非风格：
+
+- **同进程可能开着多个 WAL**（多库 / 多租户）。检查点 A 绝不能把引擎 B 的
+  事务写进自己的 ATT —— 否则恢复 A 时会去回滚 B 的日志，而那些 LSN 在 A 里
+  根本不存在。
+- **全局表会跨实例泄漏**：一个引擎 `close()` 后残留的僵尸事务，会让下一次
+  检查点记下一个「永远活跃」的事务。
+
+`wal_engine.h` 只前置声明 `class TxnRegistry;` 并用 `unique_ptr` 持有，以免
+`wal_engine.h → txn_registry.h → analysis.h → wal_engine.h` 形成循环包含。
+
+#### `touch()` 的单调性
+
+`touch()` 忽略比当前值更小的 `last_lsn`。日志只追加，`last_lsn` 不该回退；
+一次迟到的 `touch` 若把值改小，会把 Undo 的起点往回拉，**漏掉该事务后续的
+记录** —— 那正是未提交数据泄漏的另一种形式。
+
+#### Analysis 必须从种子开始（ARIES 的规定）
+
+`analyze_seeded(wal, seed_att, start, end)` 是恢复路径的**必需**接口，不是
+便利函数。检查点经常在有事务正在运行时产生，那些事务的 BEGIN 落在扫描区间
+之前。若调 `analyze()`（无种子），它们会被判成「BEGIN 不在区间内」→
+`broken_chains++` → `recover()` 直接拒绝恢复。于是「在有活跃事务时做检查点」
+会变成一件**让下次恢复彻底失败**的操作。
+
+种子同时初始化 `expected_prev[txn] = seed.last_lsn`，所以增量链校验依然成立：
+区间内第一条记录的 `prev_lsn` 应当正是检查点时记下的 `last_lsn`。
+
+种子里**已结束**的事务必须剔除（`if (finished()) continue;`）。这个状态真实
+可达：`commit()` 先 append COMMIT，再从注册表摘除，检查点若正好插在两步之间，
+快照里就是一个「已提交但仍在表里」的事务。`redo.cpp` 的 Undo 也会跳过已结束的
+事务（纵深防御），但 ATT 的语义就是「仅活跃」，在 Analysis 里剔除才是正确位置。
+
+#### 变异测试
+
+| 变异 | 结果 |
+|---|---|
+| `CheckpointManager` 传空 ATT | C13 失败 3 项，其中包含 `page 2 != "origmore"` —— **未提交数据上盘** |
+| `recover()` 丢弃种子（调 `analyze`） | C13 与既有恢复用例失败；恢复直接拒绝（链断裂） |
+| `analyze_seeded` 不剔除已结束事务 | analysis 用例失败 2 项 |
+
+第一条特别值得注意：空 ATT 不只是「恢复拒绝」，而是让未提交的改动留在页文件
+里，**看起来恢复成功了**。这类静默损坏不会产生任何错误信号。
+
+#### 3.1 ATT 的采集点必须晚于 `CHECKPOINT_BEGIN` 的 LSN
+
+这是 ATT 正确性的**时序**前提，也是最容易写错的一处。错误顺序：
+
+```
+t0  采集 ATT —— 事务 T 还不在表里
+t1  T 的 BEGIN 落日志，LSN = L < K
+t2  append CHECKPOINT_BEGIN，LSN = K
+```
+
+设 `K` 为 `CHECKPOINT_BEGIN` 的 LSN。恢复的 Analysis 从 `K + 1` 起扫（检查点
+已经快照过 ATT/DPT，不必重扫自己），于是 T 的 BEGIN（`L < K`）**永远扫不到**；
+检查点的 ATT 里又没有 T。恢复认为「没有活跃事务」→ 不 Undo → **未提交改动留在
+页上变成可见数据**。
+
+这个窗口从采集时刻一直延伸到 `CHECKPOINT_BEGIN` 落盘，中间隔着 `collect_dpt()`
+与编码，**不是几条指令的窄缝**。
+
+正确顺序（`create_checkpoint`）：
+
+```
+1. append CHECKPOINT_BEGIN          ← LSN = K
+2. 采集 ATT + DPT                   ← 必须晚于第 1 步
+3. append CHECKPOINT_END（携带两张表）
+4. flush(CHECKPOINT_END)
+5. 刷脏页
+```
+
+采集在 `K` 之后则三种情况都安全：
+
+| 事务最后一条记录的 LSN | 恢复为何仍能找到它 |
+|---|---|
+| `< K` | 采集点更晚，必然已看到它 |
+| `[K, 采集点]` | 采集点更晚，必然已看到它 |
+| `> 采集点` | 落在 Analysis 的扫描范围内 |
+
+为此 `create_checkpoint` 的 ATT 参数改成了 `AttProvider` **回调**：由
+`create_checkpoint` 在 `CHECKPOINT_BEGIN` 落盘之后调用。传一个已经算好的 map
+无法保证这一点——调用点必然在函数调用之前。
+
+两个重载：
+
+| 重载 | ATT 来源 | 用途 |
+|---|---|---|
+| `create_checkpoint(wal, pool)` | `wal.txn_registry().snapshot()` | **生产路径**，采集时机由实现保证 |
+| `create_checkpoint(wal, pool, att)` | 调用方给定的 map | 测试 / 手工构造；调用方自负采集时机 |
+| `create_checkpoint(wal, pool, provider)` | 回调 | 测试可精确观测采集时刻（C15） |
+
+#### 3.2 `append` 与「更新事务表」必须相对于快照原子
+
+单独一把 mutex 只能保证单次操作原子，无法保证「append 日志」与「更新
+`last_lsn`」这一对操作相对于快照是原子的：
+
+```
+线程 A: append(UPDATE) 成功      ← 记录已可见，LSN = L
+线程 A: （尚未 touch）
+线程 B: snapshot() 看到 last_lsn 还是旧值
+```
+
+若 `L < K`，恢复的 Analysis 扫不到这条记录，Undo 就从过时的 `last_lsn` 起步
+——**漏掉这条改动**，未提交数据留在页上。
+
+`TxnRegistry::append_gate()` 是一个 `std::shared_mutex`：`Transaction` 在
+append 与更新事务表之间持有**共享**锁，`snapshot()` 持有**独占**锁。用
+`shared_lock` 而非 `unique_lock` 是为了不牺牲并发 append——多个事务仍可同时
+append，只有快照需要独占。锁序恒为 `gate_ → mutex_`。
+
+对应测试：`transaction_test.cpp` 的 `registry_lifecycle`、
+`checkpoint_test.cpp` 的 C15 / C16。
+
+### 7.11 行锁与死锁避免 `[已实现]`
+
+`include/wal/lock_manager.h`、`src/lock_manager.cpp`，测试
+`tests/lock_test.cpp`（7 个用例，含真实多线程并发）。
+
+#### 7.11.1 锁是正确性前提，不是性能优化
+
+没有锁时，两个事务并发更新同一区间不只是丢更新，而是**静默的数据损坏**：
+
+```
+T1 读到 P[0..4)="AAAA"，写 before="AAAA" after="BBBB"
+T2 读到 P[0..4)="BBBB"，写 before="BBBB" after="CCCC"，commit → 页="CCCC"
+T1 abort → Undo 把 "AAAA" 写回 → T2 已提交的 "CCCC" 被销毁
+```
+
+关键在后两步：**回滚销毁别人的提交**。它比丢更新严重得多——没有任何错误
+信号，事后无从察觉，redo/undo 的幂等性也救不了（Undo 本来就该把页恢复成
+该事务开始时的样子）。
+
+所以防线不在 abort 时刻，而在**冲突的更新必须当场被拒**。测试
+`test_concurrent_update_rejected_before_clobber` 就锁在这里：T1 保持 running
+时，T2 的重叠 `update()` 必须失败。
+
+#### 7.11.2 严格全局定序（而非死锁检测）
+
+采用「按 `(page_id, offset)` 升序获取」：每个事务记住所持有的最大锁位置，
+请求更低位置直接拒绝。从根上排除死锁。
+
+**为什么不做等待图 + 死锁检测**：检测到环后必须选牺牲者并撤销其已做的修改，
+而本项目的 WAL 只允许追加——无法像数据库那样「撤销到 savepoint 再重试」。
+代价与复杂度都远高于定序。
+
+定序的实践代价也低于直觉：页面访问顺序常常本就是有序的，且**排序键相等但
+区间不重叠不算冲突**——同一页的不同行仍可并发，这正是最常见的模式。
+
+若未来实测定序成为瓶颈，应引入 wound-wait 等**无需撤销**的方案，而不是
+检测 + 撤销。
+
+#### 7.11.3 三项判定的顺序不能随意
+
+`lock()` 里的判定顺序是有意义的：
+
+| 顺序 | 判定 | 为什么必须在这个位置 |
+|---|---|---|
+| 1 | 重入（已持有覆盖该区间的独占锁 → 幂等成功） | 重入请求天然「排在自己后面」，若先做定序判定会被误报成死锁风险 |
+| 2 | 冲突（与其他事务重叠且非双共享） | 冲突可操作（换区间 / 等对方结束），定序只是预防性提示。同时命中时先报真正挡住它的是什么 |
+| 3 | 定序（`key.order() <` 本事务最大排序键） | 排除死锁的最后一道防线 |
+
+把重入放在定序之后会让合法的重入被误报——这个顺序错误确实发生过，是
+`test_strict_ordering` 抓出来的。
+
+#### 7.11.4 共享→独占升级显式拒绝
+
+支持升级需要判断本事务还持有哪些共享锁，且并发升级的死锁分析会显著复杂化。
+**半支持的升级比不支持更危险**——它会让调用方以为升级成功。故显式报错。
+
+#### 7.11.5 取锁必须在写日志之前
+
+```cpp
+if (locks_ != nullptr) {
+    const Status ls = locks_->lock(txn_id_, lk, LockMode::kExclusive, last_lsn_);
+    if (!ls.ok()) return Status::Err("update: " + ls.error());
+}
+// 之后才 append 日志、再改页
+```
+
+若日志已写而取锁失败，这次事务就带着一条「以为自己改过某页」的日志，
+但页其实没变。Undo 会拿这条日志的 before-image 去覆盖别人的数据——**一次
+失败的 update 变成了数据损坏**。取锁失败时必须完全不做任何更新。
+
+#### 7.11.6 锁持有到事务结束（严格 2PL）
+
+`commit()` / `abort()` 末尾才 `unlock_all()`。顺序不能反：
+- **abort 之前释放**：CLR 还没写完，区间就交还给别的事务，它会读到或覆盖
+  正在被回滚的中间状态。
+- **commit 之前释放**：更糟——commit 的 fsync 可能失败，此时事务状态是
+  「日志里有 COMMIT 但未持久化」，不确定。不释放锁比错误释放安全。
+
+`Transaction` 不传 `LockManager` 时完全不加锁（向后兼容单线程用法），
+但文档与构造签名都标明：**并发场景必须传入**。
+
+#### 7.11.7 已知限制
+
+- 锁只在进程内（`LockManager` 无跨进程语义）。多进程共享同一 WAL 目录时，
+  目录独占锁（见 7.1）会阻止第二个进程启动，所以本项目的模型本身就是
+  单进程。
+- 无共享锁的实际使用场景支撑：所有更新都是独占。
+- `Transaction::update` 内的多次调用必须按 `(page, offset)` 升序，否则被拒。
+- 错误信息里区分了 `out-of-order` 与 `conflict`，便于定位。
+
+## 八、检查点与 WAL 截断 `[未实现]`
+
+### 8.1 模糊检查点（设计）
+
+```cpp
+Lsn create_checkpoint() {
+    CheckpointData data;
+    data.active_txns = txn_manager_.snapshot_active();
+    data.dirty_pages  = buffer_pool_.snapshot_dirty();
+    data.redo_lsn     = compute_redo_lsn();
+
+    Lsn begin_lsn = wal_->append(build_checkpoint_begin(data));
+    async_flush_dirty_pages(data.dirty_pages);      // 后台刷脏页
+    return wal_->append(build_checkpoint_end(begin_lsn));
+}
+```
+
+### 8.2 保留策略与四维截断 `[已实现]`
+
+`include/wal/retention.h`、`src/retention.cpp`，测试
+`tests/retention_test.cpp`（10 个用例）。
+
+`truncate()` 是**被动**的：只能删尾部（回退到某个点）。保留策略要删的是
+**最老的段**，需要另一个方向的操作（见 8.3）。在它出现之前，WAL 目录只能
+单调增长。
+
+#### 8.2.1 四个维度
+
+「可以删到哪」由四者共同决定，取**最小值**：
+
+| 维度 | 来源 | 删多了的后果 |
+|---|---|---|
+| 检查点 redo 起点 | 检查点 DPT + `CHECKPOINT_BEGIN`（8.1.2） | 重启后无从重放 |
+| 活跃事务 `first_lsn` | 检查点快照的 ATT | Undo 的 `prev_lsn` 链断裂 |
+| **复制水位** | `RetentionRegistry` 登记 | 从库永久缺日志 |
+| **备份水位** | `RetentionRegistry` 登记 | 备份基线不完整 |
+
+维度 1、2 在 `compute_truncate_lsn` 里。维度 3、4 的消费者（shipper / 备份
+工具）本项目未实现，因此**无法知道它们需要什么**——这正是 `RetentionRegistry`
+存在的理由：它把「外部消费者需要什么」显式化。
+
+#### 8.2.2 最重要的一条：未知 ≠ 无需求
+
+消费者未注册时，它的真实水位是**未知**，不是 0。若把「未知」当成 0，截断水位
+就只由维度 1、2 决定 —— 于是日志会在「复制刚接上、还没确认任何 LSN」的窗口里
+被删掉，从库永久缺日志，且**没有任何报错**。
+
+所以默认行为是：**没有注册任何外部消费者时，什么都不回收**
+（返回 `kNullLsn`）。想回收必须显式声明其一：
+
+- `set_allow_unregistered_reclaim(true)` —— 确认本部署无复制/备份
+- `register_consumer()` —— 有消费者，由它报水位
+
+**「已注册但还没报过水位」同样算未知**，也返回 `kNullLsn`。这正是最容易出事的
+窗口。
+
+#### 8.2.3 水位只应单调不减
+
+`advance()` 拒绝倒退。倒退几乎总是消费者侧出了问题；静默接受会让截断水位跟着
+回退，从而删掉消费者**仍然需要**的日志。
+
+`register_consumer()` **不继承旧水位**：重新注册的消费者尚未确认任何 LSN。
+继承会让一个刚重启的复制端看起来「已经追上了」，从而允许提前删日志。
+
+#### 8.2.4 不能删掉检查点自己
+
+检查点记录就在 WAL 里。删掉它所在的段，`recover()` 会直接失败（"no checkpoint
+found"，见 8.1.2）。所以 `CHECKPOINT_BEGIN` 的 LSN 是**独立于 redo 起点**的
+硬下界——直觉上「redo 起点之前的都能删」会漏掉这条。
+
+两个函数刻意分开，就是为了让这条规则可测：
+
+- `compute_reclaim_lsn()` —— 不保护检查点记录
+- `reclaim_protect_lsn()` —— 额外把 `CHECKPOINT_BEGIN` 也算作下界
+
+#### 8.2.5 保留窗口必须在删除**之前**收紧
+
+`ReclaimOptions` 有 `min_segments`（默认 2）与 `min_bytes`（默认 64MB）。
+
+窗口必须先算出「最多能删几段」，再据此收紧水位，然后才调用
+`discard_before`。**事后再检查窗口毫无意义——段已经删了。**
+
+（本项目第一版正是先 `truncate` 再算窗口，`droppable` 算出来却被丢弃，成了死代码。）
+
+#### 8.2.6 已知限制
+
+- 回收**没有与写入并发协调**：`reclaim_segments` 必须在没有并发写入时调用，
+  否则水位可能在 `find_last_checkpoint` 与 `discard_before` 之间变化。
+  实际部署应由外部串行化（例如只在维护窗口调用）。
+- `dry_run` 只报告计划，不删文件。
+- 维度 3、4 依赖外部消费者**如实**报水位。库无法验证消费者是否真的追上；
+  一个谎报水位的消费者会让日志被提前删掉。
+### 8.3 `discard_before` —— 丢弃头部整段 `[已实现]`
+
+`SegmentManager::discard_before(lsn)` / `WalEngine::discard_before(lsn)`。
+
+保留策略要删的是**最老的段**，而 `truncate()` 删的是**尾部**——两者方向相反，
+没有 `discard_before` 就无法回收，WAL 目录只能单调增长。
+
+#### 8.3.1 段粒度是刻意的
+
+`discard_before(X)` 删掉所有 `last_lsn < X` 的整段。**保留下来那段的首条记录
+可能 `< X`** ——这是保守方向，安全。
+
+段粒度避免了「重写段内记录」：那需要把整个段搬移到新文件，而保留策略本来就
+是按段回收的，多留一个段只是让恢复多扫一点。真实数据库的 WAL 回收同样是段粒度。
+
+#### 8.3.2 三条硬约束
+
+1. **绝不删当前段**。它是唯一的写入目标，且 Windows 上被占用的文件删不掉。
+2. **删不掉的段必须报错**。静默跳过会让「目录里少了文件但清单还记着」，
+   下次 `open()` 就会因「清单说有、文件没有」而拒绝启动——保留策略跑一次
+   把库搞坏。
+3. **边车索引与段文件同生共死**。删段时一并删 `<seg>.idx` 并清内存缓存，
+   否则下次读会 seek 到已删除的偏移（见 7.4.3）。
+
+删完后必须重建段目录与清单，并把写位置重新定位到新的当前段。
+
+#### 8.3.3 回收后段号不再从 0 开始
+
+丢掉头部段之后，最老段的段号 > 0（但仍保持**相对连续**）。`open()` 的段号
+连续性校验是相对的（`dir[i].seg_no == dir[i-1].seg_no + 1`），因此不受影响；
+重启后段目录起点、末尾 LSN 都保持不变，且能继续追加。
+
+回归测试 `test_reopen_after_reclaim`：若 `open()` 错误地要求段号从 0 开始，
+这条会失败——而那正是「保留策略跑一次就再也打不开 WAL」的形状。
+## 九、复制与归档 `[未实现]`
+
+### 9.1 WAL Shipper（设计要点）
+
+后台线程按 `ship_interval` 批量发送，记录每个副本的 `last_confirmed_lsn`
+与连续失败次数。副本不健康时跳过并调度重试。
+
+### 9.2 归档（设计要点）
+
+压缩（zstd）→ 加密（AES-256-GCM）→ 写入 `archive/` → 更新索引。
+
+**不可在截断路径上同步执行**：64MB 段 zstd 约 300MB/s，会直接击穿
+fsync p99 告警阈值。必须 offload 到独立线程 + 有界队列。
+
+---
+
+## 十、测试与验证
+
+### 10.1 构建 `[已实现]`
+
+```bash
+cmake -S . -B build -DENABLE_FAULT_INJECTOR=ON   # 故障注入默认关闭
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+`ENABLE_FAULT_INJECTOR` 必须用 `option()` 正式声明——否则
+`if(ENABLE_FAULT_INJECTOR)` 读的是未定义变量，用户无法从命令行开启。
+且需用 `PUBLIC` 而非 `PRIVATE`：测试要调用 `FaultInjector::arm()`。
+
+`ENABLE_ASAN` / `ENABLE_TSAN` 的 CMake 分支只写了 GCC 风格参数，
+仅在 GCC/Clang 下可用。
+
+### 10.2 故障注入 `[已实现]`
+
+`FAULT_POINT(name)` 在命中时抛 `FaultInjector::FaultTriggered`。
+已插入的崩溃点（`src/segment_manager.cpp`）：
+
+| 崩溃点 | 位置 | 预期恢复行为 |
+|--------|------|-------------|
+| `wal_before_write` | `append()` 写段文件前 | 无记录落盘 |
+| `wal_after_write_before_fsync` | 写后、fsync 前 | 尾部被当作 torn write 截断 |
+| `wal_after_fsync` | `sync()` 之后 | 记录已持久化，必须存活 |
+| `wal_open_before_truncate_tail` | `open()` 定位后、截断前 | 再次恢复结果一致（幂等） |
+| `wal_after_truncate` | `truncate()` 之后 | 恢复反映截断后状态 |
+
+**写线程必须捕获该异常**。否则异常逃出线程函数触发 `std::terminate`
+（`0xC0000409`）——那是真崩溃而非模拟崩溃，测试无法检查磁盘状态。
+捕获后需置 `running_ = false` 并设置错误标志，让 `flush()` 明确报错
+而非误报成功（已写入但未 fsync 的记录不应被当作已持久化）。
+
+### 10.3 测试清单 `[已实现]`
+
+九个 ctest 目标，`FAULT_INJECTOR` ON/OFF 两轮均 12/12 通过，
+总耗时约 18 秒：
+
+| 目标 | 覆盖 |
+|------|------|
+| `wal_smoke` | append / flush / scan / recover / truncate 基本通路 |
+| `wal_recovery_test` | 16 个用例，逐个计时输出 |
+| `wal_fault_test` | 5 个崩溃点注入 |
+| `wal_analysis_test` | ARIES Analysis 的 8 个用例（含种子与已结束事务） |
+| `wal_buffer_pool_test` | 页缓存的 8 个用例（WAL-before-page / recLSN / sync / 驱逐） |
+| `wal_redo_test` | ARIES Redo/Undo 的 11 个用例（CLR 语义 / 幂等 / DPT 接入） |
+| `wal_txn_test` | 事务层的 12 个用例（顺序保证 / commit 持久化 / abort 回滚 / 事务表） |
+| `wal_ckpt_test` | 检查点的 17 个用例（顺序 / 跨重启恢复 / 损坏处理 / ATT / 异步 / 并发） |
+
+`tests/checkpoint_test.cpp` 中与 ATT 相关的四个用例：
+
+| 用例 | 断言 | 变异后 |
+|---|---|---|
+| `checkpoint_records_running_txn` | 事务跨检查点仍未提交 → 崩溃后全部改动被撤销 | 空 ATT 时 3 项失败（含未提交数据上盘） |
+| `att_captured_after_checkpoint_begin` | ATT 采集点的标记 LSN > `begin_lsn` | 采集挪到 BEGIN 之前时立即失败 |
+| `checkpoint_concurrent_with_transactions` | 4 线程事务 + 并发检查点 → `recover()` 成功、幂等、无残留未提交数据 | 空 ATT 时报「残留未提交数据」 |
+| `checkpoint_with_committed_txn_not_undone` | 快照里已提交的事务不被 Undo | — |
+
+C16 的设计要点：约 1/4 的事务被**故意泄漏**（`new` 之后不 delete），于是崩溃
+时它们仍在运行。若所有事务都规规矩矩结束，崩溃时没有活跃事务，ATT 写错也
+无所谓——那样这个用例对 ATT 缺陷毫无鉴别力。这一点是实测出来的：第一版 C16
+让所有事务正常结束，空 ATT 变异下**照样通过**。
+| `wal_lock_test` | 锁与并发的 7 个用例（冲突 / 定序 / abort 覆盖防护） |
+| `wal_segindex_test` | 稀疏索引的 5 个用例（边车 / CRC 回退 / 重启后命中） |
+| wal_bgthread_test | 后台线程并发 7 个用例（append / flush / CV worker 持锁约束） |
+| wal_cvworker_probe | CV worker 四形状二分（默认跑支持的形状，ll 复现缺陷） |
+| `wal_fuzz_test` | 恢复路径确定性模糊测试（见 10.4），含 Analysis 不变量 |
+
+`tests/recovery_test.cpp`：
+
+1. `test_crc32c_agreement` — 软硬件路径一致 + 标准向量 `0xE3069283`
+2. `test_corruption_rejected` — 中部 CRC 损坏拒绝启动且数据未被截断
+3. `test_torn_tail_truncated` — 尾部不完整静默截断
+4. `test_missing_segment_errors` — 删除中间段后 `open()` 因段号缺口拒绝启动
+5. `test_multi_segment_scan` — 小容量段滚动出多段，校验段号连续、
+   段间 LSN 不交叠、每段不超容量、跨段扫描结果与全量一致
+6. **`test_lsn_monotonic_in_file`** — 关键回归防线
+7. `test_no_lsn_reuse_after_truncate` — truncate + recover 不复用 LSN
+8. `test_read_range_indexed` — 稀疏索引结果集与全量扫描一致
+9. `test_manifest` — 清单覆盖除末段外全部段、重开后目录逐项一致、
+   清单损坏/缺失时静默回退全量扫描并自愈重写
+10. `test_durable_lsn_has_no_gaps` — `durable_lsn` 单调不减、指向的记录可读，
+    收尾全量校验 LSN 序列连续
+11. `test_read_path_reports_corruption` — 历史段损坏时 `scan` 必须报错
+12. `test_reopen_then_append` — 只调 `open()` 不调 `recover()` 后追加不得挂起
+13. `test_truncate_removes_segments_cleanly` — 删段后目录不得残留已删条目，
+    且重新打开必须成功
+14. `test_dir_lock_rejects_second_open` — 同目录第二个引擎被拒绝、不同目录互不
+    影响、失败尝试不得误释放锁、析构后可重新打开
+15. **`test_empty_rolled_segment_recovers`** — 段滚动中途崩溃留下的空段必须能打开、
+    原记录一条不少、能继续追加、**新 LSN 大于崩溃前末条**、再次打开仍正常
+    （见 7.6.1 / 7.6.2）
+16. **`test_truncate_then_append_must_not_gap`** — 同进程内 `truncate` 之后继续追加，
+    LSN 必须从截断点重新开始、flush 不得挂起、磁盘上的 LSN 必须连续、重开后追加
+    仍正常（见 7.6.3）
+
+`tests/analysis_test.cpp`（8 个用例，重点在「日志不完整」而非正常路径）：
+
+1. `test_all_committed` — 全部已提交时 ATT 为空、commit_lsns 完整
+2. `test_uncommitted_in_att` — 未提交事务留在 ATT，max_lsn 为其 last_lsn
+3. `test_aborted_not_active` — ABORT 的事务不算活跃
+4. **`test_missing_begin_not_fabricated`** — BEGIN 不在扫描区间内时，
+   **绝不能**臆造 `first_lsn = kNullLsn` 的事务
+5. `test_broken_prev_lsn_detected` — prev_lsn 断裂必须被 `verify_txn_chains` 检出
+6. `test_clr_and_max_rec_lsn` — CLR 视为事务最后一条日志
+7. `test_max_rec_lsn_across_txns` — Undo 起点取各活跃事务的**最大** last_lsn
+8. **`test_seeded_analysis_survives_begin_before_range`** — 有种子时
+   「BEGIN 早于扫描起点」的事务不再判为链断裂；同一份日志不给种子则**必然**
+   判为断裂 —— 证明种子是必需的，也即 `recover()` 必须用 `analyze_seeded`
+9. 同上附带断言：种子里已 COMMIT / 已 ABORT 的事务不得留在 ATT
+   （`commit()` 先 append COMMIT 再摘除注册表，这个中间态真实可达；
+   若不剔除，恢复会去 Undo 一个已提交事务）
+
+第 4 项经变异测试确认：把「BEGIN 缺失时跳过」改回 `operator[]` 凭空创建，
+该用例与模糊测试立即失败。
+
+第 9 项经变异测试确认：去掉 `if (finished()) continue;` 后该用例失败 2 项。
+
+`tests/buffer_pool_test.cpp`（8 个用例）：
+
+1. `test_basic_with_wal` — 基本读写、刷盘、recLSN 上报后清空
+2. **`test_wal_before_page`** — 写页**那一刻**的 `durable_lsn` 必须 ≥ `page_lsn`
+3. **`test_no_page_write_when_wal_cannot_sync`** — WAL 无法持久化时
+   `flush_dirty` 失败且**零页写入**，页保持脏以便重试
+4. `test_capacity_exhaustion` — 只驱逐干净的未 pin 页；脏页与被 pin 的页
+   都保留；无法驱逐时返回错误而非等待
+5. `test_rec_lsn_captured_on_first_dirty` — recLSN 取首次变脏的 LSN，
+   而 `page_lsn` 取最大值
+6. `test_page_persistence` — 重建池后能读回页内容；读回的页为干净
+7. `test_unopened_engine_accessors` — 未 `open()` 的引擎上所有公开访问器
+   不得崩溃
+8. `test_new_page_read` — 读取超出文件末尾的页返回零页而非错误
+
+第 2、3 项经变异测试确认（禁用 `flush_dirty` 里的 WAL flush 后共 5 处断言
+失败）。**这里有个关键的测试设计教训**：只在 `flush_dirty` 返回后查
+`durable_lsn` 是无效的——写线程可能恰好已自行推进水位线，违反规则的实现
+也能蒙混过关（实测确实蒙混过关过两轮）。必须在写发生的瞬间取样
+（`MemStore::write` 里记录 `durable_at_write`），或构造一条无法同步的路径。
+
+> 另一条平台约束：Windows 上带打开句柄的文件无法删除。测试里
+> `FilePageStore` 必须先析构再 `remove`，且 `fs::remove` 要带
+> `error_code`（否则抛异常）。`.wal.lock` 同理——目录锁持有期间
+> `remove_all(wal_dir)` 在 Windows 上会失败。
+
+第 6 项：4 线程 × 1500 次并发 append 后校验段文件内 LSN 严格递增、
+无重复、无空洞。**修复前能稳定复现 53 处逆序**。
+
+第 10 项经**变异测试**确认有效：把「只写连续前缀」改回「整批写入」后，
+第 10 项与第 6 项都会失败。
+
+> 写自采样型用例时的两个陷阱（都实测踩过）：
+> - `read_range` 每次调用都要 open 段文件，采样线程无节制自旋会把磁盘 IO
+>   抢光，让写线程几乎无法推进（实测 50s vs 3s）。必须限流。
+> - 写线程迭代数不能太小——600 次时整个跑完只有 20 来次采样，
+>   用例看似通过实则几乎不设防。
+
+### 10.4 模糊测试 `[已实现]`
+
+`tests/fuzz_test.cpp`。随机操作序列下检验不变量，而不是检验某个具体场景。
+确定性种子，失败时打印可直接重放的 seed：
+
+```
+wal_fuzz <base_seed> <rounds> <ops_per_round>
+wal_fuzz <失败轮次的 seed> 0 <ops>     # rounds=0 表示直接使用该 seed
+```
+
+CI 用固定种子 `20240617 120 24`。随机操作覆盖：
+
+- 追加 + flush 批次
+- truncate（跨段删除）
+- 重启（销毁并重建引擎，交叉验证磁盘上的 LSN）
+- 磁盘破坏：随机字节翻转 / 文件截短 / 段文件删除
+
+**核心不变量是「前缀语义」**：破坏后存活的 LSN 必须是期望集合的一个前缀。
+不能断言「全部存活」——截短段文件会干净地丢掉尾部若干条，当前段末条记录
+被随机字节打坏也会被当作 torn write 截断，这些都是合法行为。
+真正危险的是**内部空洞**：某个 LSN 没了、比它大的却还在。
+
+> **约束：同一时刻只能有一个 `WalEngine` 指向同一目录。**
+> 该约束现由目录独占锁强制（12.1.1），第二个引擎会被明确拒绝。
+> 但模糊测试仍需显式销毁引擎再破坏磁盘——因为「锁冲突」会让
+> `open()` 失败，测试就无法继续验证破坏后的行为。
+> 模糊测试早期版本没有这个约束，`probe.open()` 直接把第一个引擎
+> 正在追加的文件截断了。
+
+这个测试发现了三个真实缺陷（详见 13.4）：`open()` 不重置 LSN 分配器、
+`truncate` 目录残留已删段、读路径静默返回残缺结果。
+
+### 10.5 静态审计工具链
+
+| 工具 | 用途 | 备注 |
+|------|------|------|
+| AddressSanitizer | 越界、UAF | CMake `ENABLE_ASAN`，仅非 MSVC |
+| ThreadSanitizer | 数据竞争 | CMake `ENABLE_TSAN`，仅非 MSVC |
+| Clang-Tidy | 代码规范 | 未接入 CI |
+
+### 10.6 未覆盖
+
+- **多段 + 崩溃**：崩溃注入测试均在单段内，段滚动过程中的崩溃点未覆盖。
+- **压力与性能**：无基准测试（见 11.3）。
+- **同一目录多实例**：未定义行为，模糊测试已规避。
+- **并发 Redo**：恢复期 Redo 假定没有并发写入；多线程恢复同一目录未测试。
+- **多引擎同进程**：每引擎一份事务表已实现并测试，但「同进程同时开两个引擎
+  并各自恢复」的端到端场景未覆盖。
+- **shipper**：保留策略的复制/备份消费者只有水位登记接口，无真实消费者
+  （见第九章）。
+
+---
+
+## 十一、性能
+
+### 11.1 结构性瓶颈 `[已实现代码中的已知点]`
+
+- `append()` 每条记录一次堆分配 + 两次 `memcpy`（`ByteView` 未接入）。
+- `SegmentManager::append` 每条记录一次 `lseek` + 一次 `write`
+  （可用 `pwrite` 省掉 lseek）。
+- `Slot::data` 为 `std::vector`，`try_push` 每次拷贝并可能重新分配。
+  预分配 capacity 或改用字节 arena 可减少分配器压力。
+- `Slot` 无 `alignas`，跨核 false sharing。
+- 写线程每条记录一次 `segments_.append()`，内部持锁 + `lseek` + `write`；
+  可改为整批拼接后单次写。
+- `notify_pending()` 每次 `append()` 都取一次 `mutex_`，高并发下是热点。
+- `read_range` 每次调用为每个段 `open` + `close` 一次 fd。
+
+### 11.2 稀疏索引与清单的效果 `[已实现]`
+
+- `read_range` 从 O(段大小) 降到 O(kIndexStride) 条记录（仅当前段）。
+- `open()` 重建段目录从 O(整个 WAL) 降到 O(段数) + O(最后一个段)。
+
+### 11.3 性能指标 `[未实现，且原指标自相矛盾]`
+
+原文档指标无法同时成立：
+
+- 「并发写入 ≥ 90,000 ops/s」
+- 「append + commit p99 ≤ 175 µs」
+
+后者意味着最多约 5,700 次 fsync/s（1 / 175µs），与前者相差一个数量级。
+**在厘清 ops 是否含 commit、是否含 fsync、是否单线程之前，
+这些数字不应用于验收。**
+
+`benchmark_append()` 框架已在文档中给出，但**代码中不存在**。
+
+---
+
+## 十二、部署与运维
+
+### 12.1 目录结构 `[部分实现]`
+
+```text
+data/wal/
+├── 0000000000000000.wal     # 段文件，%016llu.wal
+├── 0000000000000001.wal
+├── wal_manifest.bin         # 段目录清单（append-only，逐条 CRC）
+└── .wal.lock                # 目录独占锁（OS advisory lock，见 7.0）
+```
+
+### 12.1.1 目录独占锁 `[已实现]`
+
+`include/wal/dir_lock.h`。同一目录开两个 `SegmentManager` 会互相踩踏——
+两者各自持有 fd 并对同一文件做 lseek/write/truncate。这是**静默的数据损坏**，
+没有任何报错。因此 `open()` 会获取目录独占锁，第二个引擎明确失败。
+
+两层保护，缺一不可：
+
+| 层 | 机制 | 为什么需要 |
+|----|------|-----------|
+| 进程内 | 静态注册表（canonical 路径集合） | POSIX 记录锁按**进程**而非 fd 生效，同一进程内两个 fd 各自都能「加锁成功」 |
+| 跨进程 | OS advisory lock（`fcntl` / `LockFileEx`） | 内核在进程崩溃时自动释放，不会留下需人工清理的死锁 |
+
+**不用「owner 文件 + PID」方案**：`kill -9` 后 PID 文件会变成需要人工判断的脏状态。
+
+锁只在首次 `open()` 时获取（`recover()` 会重复调用 `open()`，
+不能因此把自己锁在外面），持有到 `SegmentManager` 析构。
+
+> Windows 实现的坑：`_open()` 返回的是 CRT 文件描述符，**不是** Win32 `HANDLE`。
+> 必须用 `_get_osfhandle` 转换；直接 `reinterpret_cast` 会拿一个无意义的句柄
+> 去调 `LockFileEx`，表现为「永远加锁失败」，于是所有 `open()` 都报锁冲突。
+
+回归测试 `test_dir_lock_rejects_second_open`，并经变异测试确认
+（禁用锁后该用例立即失败）。
+
+`archive/`（压缩 + AES-GCM 加密）、`checkpoints/` **均未实现**。
+
+### 12.2 监控指标 `[未实现]`
+
+当前可从公开 API 手工获取：`durable_lsn()`、`next_lsn()`、`error_lsn()`、
+`error_message()`、`segment_list()`。
+
+### 12.3 告警阈值（设计）
+
+- WAL 生成速率 > 100 MB/s 持续 5 分钟
+- fsync p99 > 10 ms
+- checkpoint age > 300 s（依赖检查点，未实现）
+- 复制延迟 > 60 s（依赖复制，未实现）
+- 段文件数 > 1000
+
+---
+
+## 十三、设计与实现的差异记录
+
+### 13.1 待办（设计已定，代码未实现）
+
+| 项 | 章节 | 现状 | 影响 |
+|----|------|------|------|
+| `read_range` 跨段索引 | 7.4 | 仅当前段有 `index_`，历史段从段首线性扫 | Undo 的随机点查会是 O(段大小)；建议等 ARIES 落地后再做 |
+| 段回收策略 | 7.5 | 只有 `truncate()` 能删段，无「保留 N 段 / 时间窗口」策略 | WAL 目录会无限增长 |
+| `ByteView` 接入 | 3.2 | 已定义但无人引用；`append` 每条记录一次堆分配 | 分配器成为吞吐瓶颈 |
+| `BlockHeader` / 块对齐 | 4.3 | 定义存在，写入路径不写块头 | torn write 只能靠记录级 CRC，无法按块界定损坏范围 |
+| ARIES Analysis | 7.7 | ✅ 已实现（ATT + 链校验） | — |
+| ARIES Redo / Undo | 7.9 | 部分实现（不支持变长更新 / 行级 DELETE） | 变长更新恢复时残留字节 |
+| 检查点与 ATT 落盘 | 7.9.7 | 未实现 | 恢复期再次崩溃会丢失 undo 进度 |
+| `Transaction` 调用侧 | 7.8 | 未实现 | WAL-before-page 的调用顺序靠约定，无编译期保障 |
+| 检查点与四维截断 | 8 | 未实现；`truncate()` 不考虑活跃事务/复制槽/备份 | 截断可能删掉仍需保留的日志 |
+| 归档 / 复制 / 压缩加密 | 9 | 未实现 | — |
+| 监控指标 | 12.2 | 未实现 | 无法观测 |
+| 性能基准 | 11.3 | 未实现，且原指标自相矛盾 | 无法验证吞吐目标 |
+| k 路归并 | 6.4 | 用 `std::sort` | stripe 数增加后成为瓶颈 |
+| stripe 数 / 容量可配 | 6.2 | 硬编码 `4` / `1024` | 无法按负载调优 |
+| 多实例语义 | 12.1.1 | 已实现目录独占锁（进程内 + 跨进程） | ✅ 已完成 |
+| `ByteView` 命名空间 | 3.2 | 留在全局命名空间 | 接入时需迁入 `wal::` |
+
+### 13.2 未根治的正确性风险
+
+- **`kMaxGapSpins` 降级行为**：LSN 永久丢失时放弃该条并报错，
+  此时段文件会出现 LSN 空洞。生产环境应改为 fail-stop（拒绝启动）。
+- **`gap_wakeup_` 握手的时序**：写线程清标志 → sleep → 复查。
+  若生产者在写线程清标志之后、复查之前完成 push，标志会被覆盖丢失，
+  写线程多睡一轮（50µs）后仍会醒来重试——不影响正确性，只增加延迟。
+  `try_push` 每次成功都置位，故最坏情况是多睡 500µs。
+- **`segment_list()` 与 `read_range` 的 TOCTOU**：`read_range` 在锁内取
+  目录快照后释放锁做 I/O，其间写线程可能滚动段。快照中的段号仍会
+  被读取（文件存在），但新段的记录不在快照里。当前靠「快照缺失的段
+  不会产生错误结果」保证语义宽松，若将来要求强一致需重新审视。
+
+### 13.3 有意偏离
+
+| 项 | 偏离 | 理由 |
+|----|------|------|
+| `Result<void>` | 用独立的 `Status` 类 | `Result<void>` 无法实例化 |
+| CRC 覆盖范围 | header 前 40 字节，排除 `crc32c` 与 `padding` | 「覆盖整个 header」会自指 |
+| `verify_record` 版本策略 | 仅拒绝 `version > kFormatVersion` | 硬拒 `!=` 会把旧版本文件误判为损坏并静默截断 |
+| `current_seg_` | 保持 `std::atomic` | `read_range` 无锁读它做上界钳制，是正确性依赖 |
+
+### 13.4 已修复缺陷归档
+
+代码审查与模糊测试发现并已修复：
+
+| 优先级 | 缺陷 | 修复 | 测试 |
+|--------|------|------|------|
+| **P0** | `open()` 不重置 LSN 分配器 → 写线程死等、`append()` 永久挂起 | `open()` 从 `file_end_lsn_ + 1` 重置 | `test_reopen_then_append` |
+| **P0** | 中部 CRC 损坏被当作 torn write 静默截断 | 区分两类损坏，中部拒绝启动 | `test_corruption_rejected` |
+| **P0** | 段缺失时 `read_range` 静默跳过返回残缺结果 | 改为报错 | `test_missing_segment_errors` |
+| **P0** | `FAULT_POINT` 未插入任何写入路径 | 插入 5 个点；`option()` 声明 | `wal_fault_test` |
+| **P0** | `writer_cv_` 谓词漏 `!retry_batch_.empty()` → 永久阻塞 | 谓词补全 | — |
+| **P1** | `read_range` 读到历史段损坏时静默 `break` 并返回 OK | 历史段任何校验失败都报错 | `test_read_path_reports_corruption` |
+| **P1** | `truncate` 目录残留已删段 → 下次 open 永久拒绝启动 | 改为保留「边界段」并让其成为新当前段 | `test_truncate_removes_segments_cleanly` |
+| **P1** | 段文件内 LSN 乱序（实测 53 处逆序） | 只写连续前缀 + `pending_` 持有 | `test_lsn_monotonic_in_file` |
+| **P1** | `error_msg_` / `error_lsn_` 发布顺序颠倒 | `report_error()` 封装 | — |
+| **P1** | `read_range` 从段首线性扫至文件尾 | 稀疏索引 | `test_read_range_indexed` |
+| **P1** | `crc32c` 无条件用 SSE4.2 → 老 CPU SIGILL | 运行时检测 + 软件回退 | `test_crc32c_agreement` |
+| **P1** | 写线程抛异常 → `std::terminate` | try/catch + 停机标志 | `wal_fault_test` |
+| **P1** | 写线程停止后 `append()` 背压自旋不退出 | 检查 `running()` | `wal_fault_test` |
+| **P1** | 软件回退 `crc32c_sw` 索引越界（`v >> 24` 未掩码） | 修正为 slicing-by-8 双字处理 | `test_crc32c_agreement` |
+| **P1** | 段目录每次 `open()` 全量重建 → 启动 O(整个 WAL) | append-only 清单 + 自愈回退 | `test_manifest` |
+| **P1** | 段目录条目按 `current_seg_` 定位，重开后整体错位 | 改用 `index_of_segment_locked(seg_no)` | `test_manifest` |
+| **P1** | 段号缺口 / 段间 LSN 交叠 / 段头与文件名不符均被静默接受 | `open()` 三项一致性校验 | `test_missing_segment_errors` |
+| **P1** | 段头 CRC 只写不验 | `scan_segment` 校验 CRC + `segment_no` 一致性 | — |
+| **P1** | `truncate` 只能截当前段，历史段永不回收 | 跨段删除 + 边界段截尾 | `test_multi_segment_scan` |
+| **P2** | `open()` 失败残留 `coordinator_` → 永久失败 | 失败时 `reset()` | — |
+| **P2** | `truncate` 不回退 `file_end_lsn_` → LSN 复用 | 同步回退并重建索引 | `test_no_lsn_reuse_after_truncate` |
+| **P2** | `start()` 不重置 `durable_lsn_` | 重置全部状态 | — |
+| **P2** | `open()` 两次全文件扫描 | 合并为单次 `scan_segment` | — |
+| **P1** | 同目录多实例互相踩踏 → 静默数据损坏 | `DirLock`：进程内注册表 + OS advisory lock | `test_dir_lock_rejects_second_open` |
+
+---
+
+## 十四、实现路线图
+
+| 阶段 | 交付物 | 状态 |
+|------|--------|------|
+| **P0 原型** | 单文件 append-only WAL，LSN、CRC、scan、flush | ✅ 已完成 |
+| **P0 正确性** | 损坏分类、段缺失报错、故障注入、LSN 顺序不变量 | ✅ 已完成 |
+| **P0/P1 段管理** | 按字节容量滚动、段目录、清单、跨段索引、跨段 truncate | ✅ 已完成（7.1–7.5） |
+| **P1 接口安全** | 同目录独占锁（`DirLock`） | ✅ 已完成（12.1.1） |
+| **P1 回归防线** | 恢复路径模糊测试 + 变异测试验证用例有效性 | ✅ 已完成（10.3 / 10.4） |
+| **P1 段管理** | 段回收策略、历史段索引 | ⬜ 未开始（13.1 前两项） |
+| **P2 恢复** | ARIES Analysis（ATT） | ✅ 已完成（7.7） |
+| **P2 恢复** | 最小页缓存（WAL-before-page + recLSN + sync） | ✅ 已完成（7.8） |
+| **P2 恢复** | ARIES Redo / Undo（CLR、DPT 接入） | ✅ 已完成（7.9） |
+| **P1 事务集成** | `Transaction` 层：先写日志再标脏 | ✅ 已完成（7.10） |
+| **P2 恢复** | 检查点与 ATT/DPT 落盘、跨重启恢复 | ✅ 已完成（8.1） |
+| **P1 事务集成** | 行锁与死锁避免（严格定序 + 严格 2PL） | ✅ 已完成（7.11） |
+| **P2 恢复** | 异步检查点 / fuzzy checkpoint（不阻塞写入） | ✅ 已完成（8.1.5） |
+| **P2 性能** | 历史段 LSN 索引（Undo 的随机点查） | ✅ 已完成（7.4） |
+| **P2 生产化** | 指标、告警、基准（需先厘清指标定义） | ⬜ 未开始 |
+| **P2 保留** | 四维截断 + 段回收（discard_before） | ✅ 已完成（8.2 / 8.3） |
+| **P3 扩展** | 归档、复制、CDC、压缩加密、k 路归并 | ⬜ 未开始（复制侧水位需真实 shipper 登记） |
+| **P4 高级** | 并行 Redo、PITR、跨地域复制 | ⬜ 未开始 |
+
+**建议的下一步顺序**：
+
+恢复链路现已**跨重启闭合**，事务层有行锁保护，历史段点查有稀疏索引。剩下的
+按优先级：
+
+1. **异步检查点**。当前 `create_checkpoint` 会同步 `flush_dirty` 并阻塞
+   调用方，无法周期性自动执行。这是当前最大的功能缺口——检查点不能自动发生，
+   恢复起点就会随日志增长不断变老。
+2. **段回收策略 + 复制/备份侧截断水位**（§8.2）。`truncate()` 只能被动
+   调用，WAL 目录会无限增长；而 `compute_truncate_lsn` 只能算两维。
+3. **厘清性能指标定义**（11.3）。`read_stats()` 已提供了一个可用的读放大
+   观测点，可作为该节的起点。
+4. **并行 Redo**（P4）。需先定义页 latch 获取顺序与 redo 期间的写入准入。

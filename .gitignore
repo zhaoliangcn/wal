@@ -1,0 +1,25 @@
+# ---- 构建产物 ----
+build/
+build_fi/
+out/
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.exe
+*.dll
+*.lib
+*.exp
+
+# ---- 测试运行产生的数据目录 ----
+# 各测试用相对路径创建 WAL 目录；从仓库根直接运行二进制时会落在根目录上。
+*_data/
+x/
+data/
+
+# ---- 其它 ----
+*.log
+*.tmp
+*.orig
+*.rej

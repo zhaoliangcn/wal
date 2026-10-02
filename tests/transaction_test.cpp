@@ -1,0 +1,595 @@
+// transaction_test.cpp —— 事务层测试
+//
+// 三条核心保证：
+//   1. WAL-before-page 的**顺序**：日志先写、页才动。调用方无别的路径。
+//   2. commit 返回时 COMMIT 已持久化 —— 否则「提交成功」是谎言
+//   3. abort 真的把 before-image 恢复回去，且日志留下 CLR + ABORT
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "wal/analysis.h"
+#include "wal/buffer_pool.h"
+#include "wal/data_record.h"
+#include "wal/redo.h"
+#include "wal/transaction.h"
+#include "wal/txn_registry.h"
+
+using namespace wal;
+
+namespace {
+
+int failures = 0;
+#define CHECK(cond)                                              \
+    do {                                                         \
+        if (!(cond)) {                                           \
+            std::fprintf(stderr, "CHECK failed at %s:%d: %s\n",  \
+                         __FILE__, __LINE__, #cond);             \
+            ++failures;                                          \
+        }                                                        \
+    } while (0)
+
+#define CHECK_MSG(cond, msg)                                     \
+    do {                                                         \
+        if (!(cond)) {                                           \
+            std::fprintf(stderr, "CHECK failed at %s:%d: %s (%s)\n", \
+                         __FILE__, __LINE__, #cond, msg);        \
+            ++failures;                                          \
+        }                                                        \
+    } while (0)
+
+class MemStore : public PageStore {
+public:
+    Status read(PageId id, std::vector<std::byte>& out) override {
+        auto it = pages.find(id);
+        out = std::vector<std::byte>(kPageSize, std::byte{0});
+        if (it != pages.end()) out = it->second;
+        return Status::Ok();
+    }
+    Status write(PageId id, const std::vector<std::byte>& data) override {
+        pending[id] = data;
+        return Status::Ok();
+    }
+    Status sync() override {
+        for (auto& kv : pending) pages[kv.first] = kv.second;
+        pending.clear();
+        return Status::Ok();
+    }
+    std::string text(PageId id, size_t off, size_t n) const {
+        auto it = pages.find(id);
+        std::vector<std::byte> tmp(kPageSize, std::byte{0});
+        const std::vector<std::byte>* d =
+            (it != pages.end()) ? &it->second : &tmp;
+        return std::string(reinterpret_cast<const char*>(d->data()) + off, n);
+    }
+    std::map<PageId, std::vector<std::byte>> pages;
+    std::map<PageId, std::vector<std::byte>> pending;
+};
+
+struct Fixture {
+    std::string dir;
+    WalEngine* wal{nullptr};
+    MemStore* store{nullptr};
+    std::unique_ptr<BufferPool> pool;
+
+    void init(const std::string& base, const char* name, size_t cap = 16) {
+        dir = base + "/" + name;
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        auto* w = new WalEngine(WalOptions{dir});
+        CHECK(w->open().ok());
+        wal = w;
+        auto* s = new MemStore();
+        store = s;
+        pool.reset(new BufferPool(std::unique_ptr<PageStore>(s),
+                                  BufferPoolOptions{cap}));
+    }
+    void done() {
+        pool.reset();
+        delete wal;
+        wal = nullptr;
+    }
+    ~Fixture() { done(); }
+};
+
+std::string read_page(BufferPool& pool, PageId id, size_t off, size_t n) {
+    Result<Page*> p = pool.fetch_page(id);
+    CHECK(p.ok());
+    if (!p.ok()) return std::string();
+    std::string s(reinterpret_cast<const char*>(p.value()->data.data()) + off, n);
+    CHECK(pool.unpin_page(id).ok());
+    return s;
+}
+
+// T1: begin + update + commit 的正常路径
+void test_basic_commit(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_basic");
+
+    auto tid = allocate_txn_id();
+    CHECK(tid.ok());
+    Transaction txn(*f.wal, *f.pool, tid.value());
+    CHECK(txn.state() == TxnRunState::kNew);
+    CHECK(txn.begin().ok());
+    CHECK(txn.state() == TxnRunState::kRunning);
+
+    CHECK(txn.update(1, 0, "aaaa", 4, "bbbb").ok());
+    CHECK_MSG(read_page(*f.pool, 1, 0, 4) == "bbbb", "update 应已改页");
+    CHECK(txn.commit().ok());
+    CHECK(txn.finished());
+
+    // COMMIT 必须已持久化
+    CHECK_MSG(f.wal->durable_lsn() >= txn.last_lsn(),
+              "commit 返回时 COMMIT 必须已持久化");
+    CHECK(f.pool->flush_dirty(*f.wal).ok());
+    CHECK_MSG(f.store->text(1, 0, 4) == "bbbb", "提交后刷盘应持久化新值");
+}
+
+// T2: commit 返回时 durable_lsn >= commit_lsn（不可省的那次 fsync）
+void test_commit_durability(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_durable");
+
+    auto tid = allocate_txn_id();
+    Transaction txn(*f.wal, *f.pool, tid.value());
+    CHECK(txn.begin().ok());
+    CHECK(txn.update(2, 10, "cccc", 4, "dddd").ok());
+    const Lsn before_commit = f.wal->next_lsn();
+    CHECK(txn.commit().ok());
+
+    // 不做任何额外 flush：commit 自己必须已完成持久化
+    CHECK_MSG(f.wal->durable_lsn() >= before_commit,
+              "commit 返回后 durable_lsn 必须已覆盖 COMMIT 记录");
+    CHECK_MSG(f.wal->durable_lsn() >= txn.last_lsn(),
+              "durable_lsn 必须 >= commit_lsn");
+}
+
+// T3: abort 把 before-image 恢复回去，并留下 CLR + ABORT
+void test_abort_restores_and_logs(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_abort");
+
+    auto tid = allocate_txn_id();
+    Transaction txn(*f.wal, *f.pool, tid.value());
+    CHECK(txn.begin().ok());
+    CHECK(txn.update(3, 0, "orig", 4, "mod1").ok());
+    CHECK(txn.update(3, 4, "orig", 4, "mod2").ok());
+    CHECK(read_page(*f.pool, 3, 0, 8) == "mod1mod2");
+
+    const Status ab_st = txn.abort();
+    CHECK_MSG(ab_st.ok(), "abort 应成功");
+    if (!ab_st.ok()) std::fprintf(stderr, "abort error: %s\n", ab_st.error().c_str());
+    CHECK(txn.state() == TxnRunState::kAborted);
+    CHECK_MSG(read_page(*f.pool, 3, 0, 8) == "origorig",
+              "abort 应恢复全部 before-image");
+
+    // abort 必须已落盘
+    CHECK_MSG(f.store->text(3, 0, 8) == "origorig",
+              "abort 的回滚结果必须已持久化");
+
+    // 日志里应有 CLR 与 ABORT，且链完整
+    const auto recs = f.wal->scan(1, f.wal->next_lsn());
+    CHECK(recs.ok());
+    int clr = 0, ab = 0;
+    for (const WalRecord& r : recs.value()) {
+        const auto t = static_cast<RecordType>(r.header.type);
+        if (t == RecordType::CLR) ++clr;
+        if (t == RecordType::ABORT) ++ab;
+    }
+    CHECK_MSG(clr == 2, "两条更新应写 2 条 CLR");
+    CHECK_MSG(ab == 1, "abort 应写 1 条 ABORT");
+    CHECK_MSG(verify_txn_chains(*f.wal, 1, f.wal->next_lsn()).ok(),
+              "abort 后的日志链必须完整");
+}
+
+// T4: 非 running 状态的操作一律被拒绝
+void test_reject_updates_after_finish(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_state");
+
+    auto tid = allocate_txn_id();
+    Transaction txn(*f.wal, *f.pool, tid.value());
+
+    // 未 begin 不得 update
+    CHECK_MSG(!txn.update(1, 0, "a", 1, "b").ok(), "未 begin 不得 update");
+    CHECK_MSG(!txn.commit().ok(), "未 begin 不得 commit");
+
+    CHECK(txn.begin().ok());
+    CHECK_MSG(!txn.begin().ok(), "已 begin 不得重复 begin");
+    CHECK(txn.update(1, 0, "a", 1, "b").ok());
+    CHECK(txn.commit().ok());
+
+    // 已提交：任何写都必须拒绝
+    CHECK_MSG(!txn.update(1, 0, "b", 1, "c").ok(), "已提交不得 update");
+    CHECK_MSG(!txn.commit().ok(), "已提交不得重复 commit");
+    CHECK_MSG(!txn.abort().ok(), "已提交不得 abort");
+}
+
+// T5: 等长约束 —— 变长更新必须被拒绝，且页不能变
+void test_reject_variable_length_update(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_varlen");
+
+    auto tid = allocate_txn_id();
+    Transaction txn(*f.wal, *f.pool, tid.value());
+    CHECK(txn.begin().ok());
+
+    // 等长的应正常
+    CHECK(txn.update(1, 0, "aaaa", 4, "bbbb").ok());
+    CHECK(read_page(*f.pool, 1, 0, 4) == "bbbb");
+
+    // 变长必须被拒绝。注意 API 只接受 (old, len, new) 三元组 —— new 与
+    // old 共用 len，**根本没有表达变长的方式**。所以这条断言检查的是
+    // 下层的 validate_update_lengths 是否拦得住绕开事务层的调用
+    // （例如 redo 期间遇到外部产生的变长记录）。
+    DataChange vc;
+    vc.page_id = 1;
+    vc.offset_in_page = 0;
+    vc.old_value = std::vector<std::byte>(4, std::byte{0});
+    vc.new_value = std::vector<std::byte>(5, std::byte{0});
+    CHECK_MSG(!validate_update_lengths(vc).ok(),
+              "变长 DataChange 必须被 validate_update_lengths 拒绝");
+
+    // 被拒绝的变长记录不得影响页内容
+    CHECK(read_page(*f.pool, 1, 0, 4) == "bbbb");
+}
+
+// T6: 边界检查 —— 越界与空区间
+void test_update_bounds(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_bounds");
+
+    auto tid = allocate_txn_id();
+    Transaction txn(*f.wal, *f.pool, tid.value());
+    CHECK(txn.begin().ok());
+
+    CHECK_MSG(!txn.update(1, 0, nullptr, 0, "x").ok(), "空区间必须被拒绝");
+    CHECK_MSG(!txn.update(1, kPageSize - 2, "ab", 4, "cd").ok(),
+              "越过页尾必须被拒绝");
+    CHECK_MSG(!txn.update(1, kPageSize - 4, "ab", 4, nullptr).ok(),
+              "new_value 为 nullptr 必须被拒绝");
+
+    // 恰好贴页尾应允许
+    CHECK_MSG(txn.update(1, kPageSize - 4, "aaaa", 4, "bbbb").ok(),
+              "恰好到页尾应允许");
+}
+
+// T7: 析构未提交事务必须回滚，不能把「放弃」变成「提交」
+void test_destructor_aborts(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_dtor");
+
+    auto tid = allocate_txn_id();
+    {
+        Transaction txn(*f.wal, *f.pool, tid.value());
+        CHECK(txn.begin().ok());
+        CHECK(txn.update(5, 0, "orig", 4, "modx").ok());
+        CHECK(read_page(*f.pool, 5, 0, 4) == "modx");
+        // 不 commit，直接析构
+    }
+    CHECK_MSG(read_page(*f.pool, 5, 0, 4) == "orig",
+              "析构未提交事务应回滚，不能留下已提交的页");
+    CHECK_MSG(f.store->text(5, 0, 4) == "orig",
+              "析构回滚的结果必须已落盘");
+
+    // 该事务在日志里应是已回滚状态
+    const AnalysisResult an = analyze(*f.wal, 1, f.wal->next_lsn());
+    CHECK_MSG(an.active_txns.empty(), "已 abort 的事务不应留在 ATT");
+}
+
+// T11: 链上出现 CLR 后紧跟 ABORT —— ATT 必须清空该事务
+//
+// 这条针对 analyze() 的一个真实缺陷：CLR 的 prev_lsn 复用为
+// undo_next_lsn，若把它当普通记录做链校验就会判成「链断裂」，
+// chain_broken 随后让 ABORT 被跳过，事务永远留在 ATT 里 —— 恢复时
+// 会被反复回滚，且 ATT 永远非空。
+void test_clr_then_abort_leaves_att(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_clr_att", 32);
+
+    auto tid = allocate_txn_id();
+    CHECK(tid.ok());
+    Transaction txn(*f.wal, *f.pool, tid.value());
+    CHECK(txn.begin().ok());
+    CHECK(txn.update(70, 0, "aaa", 3, "bbb").ok());
+    CHECK(txn.update(70, 3, "ccc", 3, "ddd").ok());
+    CHECK(txn.abort().ok());          // 写 2 条 CLR + 1 条 ABORT
+
+    const auto recs = f.wal->scan(1, f.wal->next_lsn());
+    CHECK(recs.ok());
+    int clr = 0, ab = 0;
+    for (const WalRecord& r : recs.value()) {
+        const auto t = static_cast<RecordType>(r.header.type);
+        if (t == RecordType::CLR) ++clr;
+        if (t == RecordType::ABORT) ++ab;
+    }
+    CHECK_MSG(clr == 2, "应有 2 条 CLR");
+    CHECK_MSG(ab == 1, "应有 1 条 ABORT");
+
+    const AnalysisResult an = analyze(*f.wal, 1, f.wal->next_lsn());
+    CHECK_MSG(an.broken_chains == 0, "正常的 CLR+ABORT 不该被判为链断裂");
+    CHECK_MSG(an.active_txns.empty(),
+              "CLR 之后的 ABORT 必须让事务离开 ATT");
+}
+
+// T8: 多事务交错 —— 各自独立回滚，互不干扰
+void test_interleaved_transactions(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_interleave", 32);
+
+    auto t1 = allocate_txn_id();
+    auto t2 = allocate_txn_id();
+    Transaction a(*f.wal, *f.pool, t1.value());
+    Transaction b(*f.wal, *f.pool, t2.value());
+    CHECK(a.begin().ok());
+    CHECK(b.begin().ok());
+
+    CHECK(a.update(10, 0, "aaaa", 4, "A1__").ok());
+    CHECK(b.update(20, 0, "bbbb", 4, "B1__").ok());
+    CHECK(a.update(10, 4, "cccc", 4, "A2__").ok());
+    CHECK(b.update(20, 4, "dddd", 4, "B2__").ok());
+
+    // a 提交，b 回滚
+    CHECK(a.commit().ok());
+    CHECK(b.abort().ok());
+
+    CHECK_MSG(read_page(*f.pool, 10, 0, 8) == "A1__A2__", "a 的改动应保留");
+    CHECK_MSG(read_page(*f.pool, 20, 0, 8) == "bbbbdddd", "b 的改动应被撤销");
+
+    CHECK_MSG(verify_txn_chains(*f.wal, 1, f.wal->next_lsn()).ok(),
+              "交错事务的日志链必须完整");
+}
+
+// T9: 崩溃恢复 —— 未提交事务被恢复期 Undo 撤销，已提交事务保留
+void test_crash_recovery_via_analysis(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_crash", 32);
+
+    const auto t1 = allocate_txn_id();
+    const auto t2 = allocate_txn_id();
+    CHECK(t1.ok());
+    CHECK(t2.ok());
+
+    {
+        Transaction a(*f.wal, *f.pool, t1.value());
+        CHECK(a.begin().ok());
+        CHECK(a.update(30, 0, "keep", 4, "CMTD").ok());
+        CHECK(a.commit().ok());
+
+        // b 不 commit：作用域结束时析构会 abort()，于是这条路径同时覆盖
+        // 「析构回滚」与「回滚后 redo 仍幂等」。
+        Transaction b(*f.wal, *f.pool, t2.value());
+        CHECK(b.begin().ok());
+        CHECK(b.update(40, 0, "keep", 4, "LOST").ok());
+    }
+
+    const AnalysisResult an = analyze(*f.wal, 1, f.wal->next_lsn());
+    // t1 已提交、t2 已 abort → ATT 应为空
+    CHECK_MSG(an.active_txns.empty(), "已结束事务不应留在 ATT");
+
+    auto rr = redo(*f.wal, *f.pool, 1, f.wal->next_lsn());
+    CHECK(rr.ok());
+    CHECK_MSG(read_page(*f.pool, 30, 0, 4) == "CMTD", "已提交数据应保留");
+    CHECK_MSG(read_page(*f.pool, 40, 0, 4) == "keep", "已回滚数据应保持原值");
+}
+
+// T10: 真崩溃 —— 绕过 Transaction 手工构造未提交状态，恢复期必须撤销
+void test_real_uncommitted_undo(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_real_crash", 32);
+
+    // 事务 1：已提交
+    auto t1 = allocate_txn_id();
+    {
+        Transaction a(*f.wal, *f.pool, t1.value());
+        CHECK(a.begin().ok());
+        CHECK(a.update(50, 0, "orig", 4, "GOOD").ok());
+        CHECK(a.commit().ok());
+    }
+
+    // 事务 2：只 begin + update，**不 commit 也不 abort**（保持 running）
+    //
+    // 不能靠「泄漏 Transaction」来模拟崩溃：析构函数会 abort()，那测的是
+    // 正常回滚而非恢复。正确做法是手工 append 日志 + 直接改页，完全绕开
+    // Transaction ——这才是崩溃后日志与页的真实状态。
+    DataChange c;
+    c.page_id = 60;
+    c.offset_in_page = 0;
+    c.old_value = std::vector<std::byte>(4, std::byte{0});
+    c.new_value = std::vector<std::byte>(4, std::byte{0});
+    const std::string oldv = "orig";
+    const std::string newv = "BAD!";
+    std::memcpy(c.old_value.data(), oldv.data(), oldv.size());
+    std::memcpy(c.new_value.data(), newv.data(), newv.size());
+    auto bgn = f.wal->append(RecordType::BEGIN, 777, kNullLsn, {});
+    CHECK(bgn.ok());
+    auto upd = f.wal->append(RecordType::UPDATE, 777, bgn.value(),
+                             encode_data_change(c));
+    CHECK(upd.ok());
+    CHECK(apply_change(*f.pool, c, upd.value(), /*undo_action=*/false).ok());
+    const Lsn end = f.wal->next_lsn();
+
+    const AnalysisResult an = analyze(*f.wal, 1, end);
+    CHECK_MSG(an.active_txns.size() == 1, "未提交事务应在 ATT 中");
+
+    const Lsn redo_start = compute_redo_start(DirtyPageTable{{50, 1}, {60, 8}});
+    auto rr = redo(*f.wal, *f.pool, redo_start, end);
+    CHECK(rr.ok());
+
+    auto ur = undo(*f.wal, *f.pool, an);
+    CHECK_MSG(ur.ok(), "恢复期 undo 应成功");
+    CHECK_MSG(read_page(*f.pool, 50, 0, 4) == "GOOD", "已提交事务应保留");
+    CHECK_MSG(read_page(*f.pool, 60, 0, 4) == "orig",
+              "未提交事务必须被撤销为原值");
+
+    // 回滚后该事务不再活跃
+    const AnalysisResult an2 = analyze(*f.wal, 1, f.wal->next_lsn());
+    CHECK_MSG(an2.active_txns.empty(), "回滚后不应再有活跃事务");
+}
+
+// T9: 活跃事务表的生命周期
+//
+// 检查点的 ATT 来自这张表，所以「事务结束了却还留在表里」是个会持续
+// 造成麻烦的缺陷：
+//   · 检查点会记下一个已经提交/abort 的事务 → 恢复去 Undo 它（已提交数据
+//     被改回去）
+//   · 保留水位被一个不存在的活跃事务拉住 → WAL 永远不能回收
+//   · 一个永不消失的僵尸事务会让每次恢复都尝试回滚它，而它的日志可能
+//     已经被 truncate 掉了
+void test_registry_lifecycle(const std::string& base) {
+    {
+        Fixture f;
+        f.init(base, "registry");
+        TxnRegistry& reg = f.wal->txn_registry();
+
+        const auto t1 = allocate_txn_id();
+        CHECK(t1.ok());
+        // begin 前不在表里
+        CHECK_MSG(!reg.contains(t1.value()), "begin 之前不该在活跃事务表里");
+
+        {
+            Transaction a(*f.wal, *f.pool, t1.value());
+            CHECK(a.begin().ok());
+            CHECK_MSG(reg.contains(t1.value()), "begin 之后必须在表里");
+            CHECK_MSG(reg.size() == 1, "此时应恰好 1 个活跃事务");
+
+            CHECK(a.update(1, 0, "aaaa", 4, "bbbb").ok());
+            // touch 必须把 last_lsn 推进到最后一条，否则检查点会让 Undo
+            // 从更早的地方起步 —— 漏掉最后这条改动。
+            const std::map<uint64_t, TxnState> snap = reg.snapshot();
+            const auto it = snap.find(t1.value());
+            CHECK(it != snap.end());
+            if (it != snap.end()) {
+                CHECK_MSG(it->second.last_lsn == a.last_lsn(),
+                          "事务表的 last_lsn 必须跟住最后一次 append");
+                CHECK_MSG(it->second.first_lsn <= it->second.last_lsn,
+                          "first_lsn 必须不大于 last_lsn");
+            }
+
+            CHECK(a.commit().ok());
+            CHECK_MSG(!reg.contains(t1.value()), "commit 之后必须从表里移除");
+        }
+        // 析构后再确认一次（析构是最后一道兜底）
+        CHECK_MSG(!reg.contains(t1.value()), "析构之后不得留下僵尸记录");
+        CHECK_MSG(reg.size() == 0,
+                  "表应为空，实际 " + std::to_string(reg.size()));
+        f.done();
+    }
+
+    // abort 路径：同样必须清干净
+    {
+        Fixture f;
+        f.init(base, "registry_abort");
+        TxnRegistry& reg = f.wal->txn_registry();
+        const auto t = allocate_txn_id();
+        CHECK(t.ok());
+        {
+            Transaction a(*f.wal, *f.pool, t.value());
+            CHECK(a.begin().ok());
+            CHECK(reg.contains(t.value()));
+            CHECK(a.abort().ok());
+            CHECK_MSG(!reg.contains(t.value()), "abort 之后必须从表里移除");
+        }
+        CHECK_MSG(reg.size() == 0, "abort 后表应为空");
+        f.done();
+    }
+
+    // 未 begin 就析构：不得凭空造出条目
+    {
+        Fixture f;
+        f.init(base, "registry_unbegun");
+        TxnRegistry& reg = f.wal->txn_registry();
+        const auto t = allocate_txn_id();
+        CHECK(t.ok());
+        {
+            Transaction a(*f.wal, *f.pool, t.value());
+        }   // 从未 begin
+        CHECK_MSG(reg.size() == 0, "从未 begin 的事务不该进表");
+        f.done();
+    }
+
+    // 引擎关闭后表必须清空：不该有事务活过一次 open/close 周期
+    {
+        const std::string dir = base + "/registry_reopen";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        WalEngine* w = new WalEngine(WalOptions{dir});
+        CHECK(w->open().ok());
+const auto t = allocate_txn_id();
+        CHECK(t.ok());
+        BufferPool pool(std::unique_ptr<PageStore>(new MemStore()),
+                        BufferPoolOptions{16});
+        // 故意泄漏：模拟事务还活跃着引擎就被销毁
+        auto* a = new Transaction(*w, pool, t.value());
+        CHECK(a->begin().ok());
+        CHECK_MSG(w->txn_registry().size() == 1, "begin 后表里应有 1 条");
+        CHECK_MSG(w->txn_registry().contains(t.value()), "事务应仍在表里");
+        // 引擎析构会清空整张表 —— 不该有事务活过一次引擎的生命周期，
+        // 残留会让下一次 open() 后的检查点记下上一个引擎的僵尸事务。
+        delete w;
+        (void)a;   // 故意泄漏，见上
+    }
+
+    // touch 的单调性：迟到的旧 LSN 不能把 Undo 起点往回拉
+    {
+        TxnRegistry reg;
+        reg.add(1, Lsn{10});
+        reg.touch(1, Lsn{20});
+        reg.touch(1, Lsn{15});   // 迟到，应被忽略
+        const std::map<uint64_t, TxnState> snap = reg.snapshot();
+        CHECK_MSG(snap.at(1).last_lsn == Lsn{20},
+                  "last_lsn 必须单调：迟到的更小值要被忽略");
+        CHECK_MSG(snap.at(1).first_lsn == Lsn{10}, "first_lsn 不得被 touch 改写");
+        reg.touch(99, Lsn{5});   // 未登记的事务，忽略且不得凭空造条目
+        CHECK_MSG(reg.size() == 1, "touch 不得为未登记事务创建条目");
+        reg.remove(1);
+        reg.remove(1);           // 幂等
+        CHECK_MSG(reg.size() == 0, "remove 应生效且幂等");
+        reg.add(2, Lsn{1});
+        reg.clear();
+        CHECK_MSG(reg.size() == 0, "clear 应清空整张表");
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string base = (argc > 1) ? argv[1] : std::string("txn_data");
+
+    struct Case {
+        const char* name;
+        void (*fn)(const std::string&);
+    };
+    const Case cases[] = {
+        {"basic_commit", test_basic_commit},
+        {"commit_durability", test_commit_durability},
+        {"abort_restores_and_logs", test_abort_restores_and_logs},
+        {"reject_updates_after_finish", test_reject_updates_after_finish},
+        {"reject_variable_length_update", test_reject_variable_length_update},
+        {"update_bounds", test_update_bounds},
+        {"destructor_aborts", test_destructor_aborts},
+        {"clr_then_abort_leaves_att", test_clr_then_abort_leaves_att},
+        {"interleaved_transactions", test_interleaved_transactions},
+        {"crash_recovery_via_analysis", test_crash_recovery_via_analysis},
+        {"real_uncommitted_undo", test_real_uncommitted_undo},
+        {"registry_lifecycle", test_registry_lifecycle},
+    };
+
+    for (const Case& c : cases) {
+        const int before = failures;
+        c.fn(base);
+        std::printf("  %-34s %s\n", c.name,
+                    failures == before ? "ok" : "FAILED");
+    }
+
+    if (failures != 0) {
+        std::fprintf(stderr, "TXN TESTS FAILED: %d checks\n", failures);
+        return 1;
+    }
+    std::printf("TXN TESTS OK\n");
+    return 0;
+}

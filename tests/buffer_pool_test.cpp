@@ -1,0 +1,453 @@
+// buffer_pool_test.cpp —— 最小页缓存测试
+//
+// 重点是 WAL-before-page 与 recLSN（DPT 的来源）。这两条若不成立，
+// 恢复要么丢数据要么跳过未刷的页——都是静默的数据损坏。
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "wal/buffer_pool.h"
+#include "wal/wal_engine.h"
+
+using namespace wal;
+
+namespace {
+
+int failures = 0;
+#define CHECK(cond)                                              \
+    do {                                                         \
+        if (!(cond)) {                                           \
+            std::fprintf(stderr, "CHECK failed at %s:%d: %s\n",  \
+                         __FILE__, __LINE__, #cond);             \
+            ++failures;                                          \
+        }                                                        \
+    } while (0)
+
+#define CHECK_MSG(cond, msg)                                     \
+    do {                                                         \
+        if (!(cond)) {                                           \
+            std::fprintf(stderr, "CHECK failed at %s:%d: %s (%s)\n", \
+                         __FILE__, __LINE__, #cond, msg);        \
+            ++failures;                                          \
+        }                                                        \
+    } while (0)
+
+std::vector<std::byte> body_of(const std::string& s) {
+    std::vector<std::byte> b(s.size());
+    if (!s.empty()) std::memcpy(b.data(), s.data(), s.size());
+    return b;
+}
+
+void put_text(Page& p, size_t off, const std::string& s) {
+    std::memcpy(p.data.data() + off, s.data(), s.size());
+}
+
+std::string get_text(const std::vector<std::byte>& d, size_t off,
+                     size_t n) {
+    return std::string(reinterpret_cast<const char*>(d.data()) + off, n);
+}
+
+// 内存版 PageStore，便于断言「页是否真的落盘」。
+//
+// 关键：记录**写页那一刻**的 wal.durable_lsn()。只在 flush_dirty 返回后
+// 再查 durable_lsn 是无效的——写线程可能恰好已自行推进水位线，那样即使
+// 违反 WAL-before-page 也测不出来。必须在写发生的瞬间取样。
+class MemStore : public PageStore {
+public:
+    Status read(PageId id, std::vector<std::byte>& out) override {
+        auto it = pages.find(id);
+        out = std::vector<std::byte>(kPageSize, std::byte{0});
+        if (it != pages.end()) out = it->second;
+        ++reads;
+        return Status::Ok();
+    }
+Status write(PageId id, const std::vector<std::byte>& data) override {
+        // 刻意不立刻生效——只有 sync() 之后才算数。这模拟真实存储中
+        // 「写进 OS 页缓存 ≠ 已持久化」这一点，也正是加 sync() 的理由。
+        pending[id] = data;
+        if (wal != nullptr) {
+            durable_at_write = wal->durable_lsn();
+            write_order.push_back(id);
+        }
+        ++writes;
+        return Status::Ok();
+    }
+    Status sync() override {
+        ++syncs;
+        if (fail_sync) return Status::Err("injected sync failure");
+        for (auto& kv : pending) pages[kv.first] = kv.second;
+        pending.clear();
+        return Status::Ok();
+    }
+
+    // 只读 sync 之后的持久化视图
+    std::vector<std::byte> persisted(PageId id) const {
+        auto it = pages.find(id);
+        if (it == pages.end()) return std::vector<std::byte>(kPageSize, std::byte{0});
+        return it->second;
+    }
+
+    std::map<PageId, std::vector<std::byte>> pages;     // 已持久化
+    std::map<PageId, std::vector<std::byte>> pending;   // 已 write 未 sync
+    std::vector<PageId> write_order;
+    Lsn durable_at_write{kNullLsn};
+    const WalEngine* wal{nullptr};
+    bool fail_sync{false};
+    int reads = 0, writes = 0, syncs = 0;
+};
+
+// B1: 基本读写与 pin/unpin（带真实 WAL 引擎）
+void test_basic_with_wal(const std::string& base) {
+    const std::string wal_dir = base + "/basic_wal";
+    std::filesystem::remove_all(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    // 必须先写 WAL 再标脏：flush_dirty 会结构性地把 WAL 刷到 page_lsn，
+    // 若对应的日志记录根本不存在，flush 将永久等待（这是 WAL-before-page
+    // 的正确代价，不是缺陷）。
+    auto rec = wal.append(RecordType::UPDATE, 1, kNullLsn, body_of("u"));
+    CHECK(rec.ok());
+    CHECK(wal.flush(rec.value()).ok());
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    MemStore* raw = store.get();
+    BufferPool pool(std::move(store), BufferPoolOptions{8});
+
+    auto p = pool.fetch_page(42);
+    CHECK(p.ok());
+    put_text(*p.value(), 0, "hello");
+    CHECK(pool.mark_dirty(42, rec.value()).ok());
+    CHECK(pool.dirty_count() == 1);
+
+    const auto fr = pool.flush_dirty(wal);
+    CHECK(fr.ok());
+    CHECK_MSG(fr.value().pages_written == 1, "应刷 1 页");
+    CHECK_MSG(raw->writes == 1, "PageStore 应被写 1 次");
+    CHECK_MSG(raw->pages.count(42) == 1, "页 42 应已落盘");
+
+    // 刷完不再是脏页
+    CHECK_MSG(pool.dirty_count() == 0, "刷盘后不应再有脏页");
+    // 且 recLSN 上报后被清空，避免重复计入 DPT
+    CHECK_MSG(fr.value().rec_lsns.at(42) == rec.value(),
+              ("recLSN 应等于该 UPDATE 的 LSN " +
+               std::to_string(rec.value())).c_str());
+    const auto fr2 = pool.flush_dirty(wal);
+    CHECK(fr2.ok());
+    CHECK_MSG(fr2.value().rec_lsns.empty(),
+              "第二次刷盘不应重复上报 recLSN");
+
+    CHECK(pool.unpin_page(42).ok());
+}
+
+// B2: WAL-before-page —— 页的 page_lsn 超过 durable 时必须先刷 WAL
+void test_wal_before_page(const std::string& base) {
+    const std::string wal_dir = base + "/walbefore";
+    std::filesystem::remove_all(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    MemStore* raw = store.get();
+    raw->wal = &wal;   // 记录写页瞬间的 durable_lsn
+    BufferPool pool(std::move(store), BufferPoolOptions{8});
+
+    auto r = wal.append(RecordType::UPDATE, 1, kNullLsn, body_of("x"));
+    CHECK(r.ok());
+    const Lsn update_lsn = r.value();
+    // 故意不 flush：写页时 WAL 很可能尚未持久化
+
+    auto p = pool.fetch_page(1);
+    CHECK(p.ok());
+    put_text(*p.value(), 0, "dirty");
+    CHECK(pool.mark_dirty(1, update_lsn).ok());
+    CHECK_MSG(p.value()->page_lsn == update_lsn, "page_lsn 应为 UPDATE 的 LSN");
+
+    const auto fr = pool.flush_dirty(wal);
+    CHECK_MSG(fr.ok(), "flush_dirty 应先刷 WAL 再写页");
+    CHECK_MSG(raw->writes == 1, "页应已写入");
+
+    // 决定性断言：写页**那一刻** WAL 必须已持久化到 page_lsn。
+    // 只在 flush_dirty 返回后查 durable_lsn 是无效的——写线程可能恰好
+    // 已自行推进水位线，那样即使违反 WAL-before-page 也测不出来。
+    CHECK_MSG(raw->durable_at_write >= update_lsn,
+              ("WAL-before-page 被违反：写页瞬间 durable_lsn=" +
+               std::to_string(raw->durable_at_write) + " < page_lsn=" +
+               std::to_string(update_lsn)).c_str());
+}
+
+// B3: WAL 无法达到持久化时，一张页都不能写
+//
+// 这是 WAL-before-page 的**决定性**断言：用一个未 open 的 WalEngine，
+// 其 flush() 必然立即失败，于是 flush_dirty 必须整批放弃。
+//
+// 反面做法（只在 flush_dirty 返回后查 durable_lsn）是无效的：写线程可能
+// 恰好已自行推进水位线，违反规则的实现也能蒙混过关——实测确实蒙混过关过。
+void test_no_page_write_when_wal_cannot_sync(const std::string& base) {
+    const std::string wal_dir = base + "/walfail";
+    std::filesystem::remove_all(wal_dir);
+
+    WalEngine closed({wal_dir});   // 故意不 open()
+    // 用一个可用的引擎产生日志记录
+    std::vector<Lsn> lsns;
+    {
+        WalEngine open_wal({wal_dir});
+        CHECK(open_wal.open().ok());
+        Lsn prev = kNullLsn;
+        for (int i = 0; i < 3; ++i) {
+            auto r = open_wal.append(RecordType::UPDATE, 1, prev,
+                                     body_of("u"));
+            CHECK(r.ok());
+            prev = r.value();
+            lsns.push_back(prev);
+        }
+        CHECK(open_wal.flush(prev).ok());
+    }
+    // closed 未 open → flush 必然报错
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    MemStore* raw = store.get();
+    raw->wal = &closed;
+    BufferPool pool(std::move(store), BufferPoolOptions{8});
+
+    auto p = pool.fetch_page(1);
+    CHECK(p.ok());
+    put_text(*p.value(), 0, "dirty");
+    CHECK(pool.mark_dirty(1, lsns[0]).ok());
+
+    const auto fr = pool.flush_dirty(closed);
+    CHECK_MSG(!fr.ok(), "WAL 无法持久化时 flush_dirty 必须失败");
+    CHECK_MSG(raw->writes == 0,
+              ("WAL 未持久化却写了页（writes=" +
+               std::to_string(raw->writes) + "）——违反 WAL-before-page").c_str());
+    CHECK_MSG(pool.dirty_count() == 1, "失败后页必须仍是脏的，可重试");
+
+// 用可用的引擎重试 → 应成功
+    WalEngine good({wal_dir});
+    CHECK(good.open().ok());
+    raw->wal = &good;   // 换掉未 open 的 closed，避免取样时崩溃
+    const auto fr2 = pool.flush_dirty(good);
+    CHECK_MSG(fr2.ok(), "WAL 可用后重试应成功");
+    CHECK_MSG(raw->writes == 1, "重试后应写入 1 页");
+    CHECK_MSG(raw->durable_at_write >= lsns[0],
+              "重试写页时 WAL 必须已持久化到 page_lsn");
+}
+
+// B2b: 未 open() 的引擎上调用公开访问器不得崩溃
+void test_unopened_engine_accessors(const std::string& base) {
+    const std::string wal_dir = base + "/unopened";
+    std::filesystem::remove_all(wal_dir);
+    WalEngine e({wal_dir});       // 从不 open()
+    CHECK_MSG(!e.is_open(), "未 open 的引擎 is_open 应为 false");
+    CHECK_MSG(e.durable_lsn() == 0, "未 open 时 durable_lsn 应为 0");
+    CHECK_MSG(e.next_lsn() == 1, "未 open 时 next_lsn 应为初值 1");
+    CHECK_MSG(!e.flush(1).ok(), "未 open 时 flush 应报错");
+    auto r = e.append(RecordType::UPDATE, 1, kNullLsn, body_of("x"));
+    CHECK_MSG(!r.ok(), "未 open 时 append 应报错");
+    CHECK_MSG(!e.truncate(1).ok(), "未 open 时 truncate 应报错");
+    CHECK_MSG(!e.scan(1, kMaxLsn).ok(), "未 open 时 scan 应报错");
+    CHECK_MSG(!e.recover().ok(), "未 open 时 recover 应报错");
+}
+
+// B4: 容量耗尽 —— 全部 pin 住时 fetch 必须报错，且不驱逐脏页
+void test_capacity_exhaustion(const std::string& base) {
+    const std::string wal_dir = base + "/capacity";
+    std::filesystem::remove_all(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    // 先写足量 WAL 记录并刷盘：flush_dirty 会把 WAL 刷到 page_lsn，
+    // 若该 LSN 处没有日志记录，flush 将永久等待。
+    std::vector<Lsn> lsns;
+    Lsn prev = kNullLsn;
+    for (int i = 0; i < 6; ++i) {
+        auto r = wal.append(RecordType::UPDATE, 1, prev, body_of("u"));
+        CHECK(r.ok());
+        prev = r.value();
+        lsns.push_back(prev);
+    }
+    CHECK(wal.flush(prev).ok());
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    BufferPool pool(std::move(store), BufferPoolOptions{2});
+
+    auto a = pool.fetch_page(1);
+    auto b = pool.fetch_page(2);
+    CHECK(a.ok() && b.ok());
+    CHECK(pool.size() == 2);
+    CHECK(pool.mark_dirty(1, lsns[0]).ok());   // 页 1 变脏
+
+    // 页 2 虽然干净，但被 fetch_page pin 住了 —— 不可驱逐。
+    // 这正是设计意图：驱逐被 pin 的页等于破坏调用方持有的指针。
+    auto c = pool.fetch_page(3);
+    CHECK_MSG(!c.ok(), "唯一的候选（页 2）被 pin 住，fetch 必须失败");
+
+    // 解除页 2 的 pin 后才能驱逐
+    CHECK(pool.unpin_page(2).ok());
+    auto c2 = pool.fetch_page(3);
+    CHECK_MSG(c2.ok(), "解除 pin 后应能驱逐页 2");
+    CHECK_MSG(pool.size() == 2, "容量应保持 2");
+    CHECK_MSG(pool.dirty_count() == 1, "脏页不应被驱逐");
+
+    // 现在页 1(pin,dirty) 与页 3(pin,clean)。再取页 4：页 3 被 pin，
+    // 页 1 是脏的 → 两者都不可驱逐。
+    CHECK(pool.mark_dirty(3, lsns[1]).ok());
+    auto d = pool.fetch_page(4);
+    CHECK_MSG(!d.ok(), "两帧全脏且全 pin 时 fetch 必须失败，不得驱逐脏页");
+    CHECK_MSG(pool.dirty_count() == 2, "两个脏页都应保留");
+
+    // 刷盘后可驱逐
+    const auto fr = pool.flush_dirty(wal);
+    CHECK(fr.ok());
+    CHECK(pool.dirty_count() == 0);
+    CHECK(pool.unpin_page(3).ok());
+    CHECK(pool.unpin_page(1).ok());
+    auto e = pool.fetch_page(4);
+    CHECK_MSG(e.ok(), "刷盘并解除 pin 后应能取到新帧");
+}
+
+// B5: recLSN 捕获时机 —— 必须在第一次变脏时，不是刷盘前
+void test_rec_lsn_captured_on_first_dirty(const std::string& base) {
+    const std::string wal_dir = base + "/reclsn";
+    std::filesystem::remove_all(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    BufferPool pool(std::move(store), BufferPoolOptions{8});
+
+    // 必须先写足量 WAL：mark_dirty 的 lsn 会成为 page_lsn，而
+    // flush_dirty 会把 WAL 刷到那里。引用不存在的 LSN 会永久等待。
+    std::vector<Lsn> lsns;
+    Lsn prev = kNullLsn;
+    for (int i = 0; i < 6; ++i) {
+        auto r = wal.append(RecordType::UPDATE, 1, prev, body_of("u"));
+        CHECK(r.ok());
+        prev = r.value();
+        lsns.push_back(prev);
+    }
+    CHECK(wal.flush(prev).ok());
+
+    // 第一次更新 LSN=lsns[0]
+    auto p = pool.fetch_page(7);
+    CHECK(p.ok());
+    CHECK(pool.mark_dirty(7, lsns[0]).ok());
+    // 第二次更新 LSN=lsns[4] —— recLSN 必须仍是第一次的值
+    CHECK(pool.mark_dirty(7, lsns[4]).ok());
+    CHECK_MSG(p.value()->rec_lsn == lsns[0],
+              ("recLSN 应为首次变脏时的 LSN " +
+               std::to_string(lsns[0]) + "，实际 " +
+               std::to_string(p.value()->rec_lsn)).c_str());
+    CHECK_MSG(p.value()->page_lsn == lsns[4], "page_lsn 应为最大 LSN");
+
+    const auto fr = pool.flush_dirty(wal);
+    CHECK(fr.ok());
+    CHECK_MSG(fr.value().rec_lsns.count(7) == 1, "应上报页 7");
+    CHECK_MSG(fr.value().rec_lsns.at(7) == lsns[0],
+              "DPT 中的 recLSN 应为首次变脏时的 LSN");
+}
+
+// B6: 页内容跨池持久化 —— 重新建池后能读回
+void test_page_persistence(const std::string& base) {
+    const std::string wal_dir = base + "/persist_wal";
+    const std::string data_path = base + "/pages.dat";
+    std::filesystem::remove_all(wal_dir);
+    std::filesystem::remove(data_path);
+
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(new FilePageStore(data_path)),
+                        BufferPoolOptions{8});
+        auto r = wal.append(RecordType::UPDATE, 1, kNullLsn, body_of("x"));
+        CHECK(r.ok());
+        auto p = pool.fetch_page(5);
+        CHECK(p.ok());
+        put_text(*p.value(), 0, "persisted-content");
+        CHECK(pool.mark_dirty(5, r.value()).ok());
+        const auto fr = pool.flush_dirty(wal);
+        CHECK(fr.ok());
+    }
+    {
+        // 新池从文件读回
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(new FilePageStore(data_path)),
+                        BufferPoolOptions{8});
+        auto p = pool.fetch_page(5);
+        CHECK(p.ok());
+        CHECK_MSG(get_text(p.value()->data, 0, 17) == "persisted-content",
+                  "重开池后应能读回页内容");
+        // 读回的页应是干净的，且 page_lsn 为 0（page_lsn 不持久化，
+        // 崩溃后由 Redo 重建）
+        CHECK_MSG(p.value()->dirty == false, "读回的页应为干净");
+    }
+    std::filesystem::remove(data_path);
+}
+
+// B7: FilePageStore 的尾部短读（新页）不应报错
+// 注意：必须先让 FilePageStore 析构再 remove —— Windows 上带打开句柄的
+// 文件无法删除，无 error_code 的 fs::remove 会抛异常。
+void test_new_page_read(const std::string& base) {
+    const std::string data_path = base + "/newpage.dat";
+    std::error_code ec;
+    std::filesystem::remove(data_path, ec);
+    {
+        FilePageStore store(data_path);
+        CHECK(store.path() == data_path);
+        // 读一个远超文件末尾的页 → 应返回零页而非错误
+        std::vector<std::byte> out;
+        CHECK(store.read(9999, out).ok());
+        CHECK_MSG(out.size() == kPageSize, "应返回整页零缓冲");
+        bool all_zero = true;
+        for (auto b : out) {
+            if (b != std::byte{0}) { all_zero = false; break; }
+        }
+        CHECK_MSG(all_zero, "新页应全零");
+    }
+    std::filesystem::remove(data_path, ec);
+}
+
+}  // namespace
+
+int main() {
+    const std::string base = "buffer_pool_data";
+    std::filesystem::create_directories(base);
+
+    struct Case {
+        const char* name;
+        void (*fn)(const std::string&);
+    };
+    const Case cases[] = {
+        {"basic_with_wal", test_basic_with_wal},
+        {"wal_before_page", test_wal_before_page},
+        {"no_page_write_when_wal_cannot_sync",
+         test_no_page_write_when_wal_cannot_sync},
+        {"capacity_exhaustion", test_capacity_exhaustion},
+        {"rec_lsn_captured_on_first_dirty",
+         test_rec_lsn_captured_on_first_dirty},
+        {"page_persistence", test_page_persistence},
+        {"unopened_engine_accessors", test_unopened_engine_accessors},
+        {"new_page_read", test_new_page_read},
+    };
+    for (const Case& c : cases) {
+        std::printf("  %-36s ", c.name);
+        std::fflush(stdout);
+        const int before = failures;
+        c.fn(base);
+        std::printf("%s\n", failures == before ? "ok" : "FAILED");
+        std::fflush(stdout);
+    }
+
+    std::filesystem::remove_all(base);
+
+    if (failures == 0) {
+        std::printf("BUFFER POOL TESTS OK\n");
+        return 0;
+    }
+    std::printf("BUFFER POOL TESTS FAILED: %d checks\n", failures);
+    return 1;
+}

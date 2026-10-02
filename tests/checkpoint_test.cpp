@@ -1,0 +1,1244 @@
+// checkpoint_test.cpp —— 检查点与 DPT 落盘测试
+//
+// 这一组针对的是「跨重启恢复」——此前 DPT 只存在于内存，进程一重启就
+// 不知道该从哪里重放，redo/undo 实现只在进程内成立。
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "wal/analysis.h"
+#include "wal/buffer_pool.h"
+#include "wal/checkpoint.h"
+#include "wal/data_record.h"
+#include "wal/lock_manager.h"
+#include "wal/redo.h"
+#include "wal/transaction.h"
+#include "wal/wal_io.h"
+
+#include <chrono>
+#include <thread>
+
+using namespace wal;
+
+namespace {
+
+int failures = 0;
+#define CHECK(cond)                                              \
+    do {                                                         \
+        if (!(cond)) {                                           \
+            std::fprintf(stderr, "CHECK failed at %s:%d: %s\n",  \
+                         __FILE__, __LINE__, #cond);             \
+            ++failures;                                          \
+        }                                                        \
+    } while (0)
+
+#define CHECK_MSG(cond, msg)                                     \
+    do {                                                         \
+        if (!(cond)) {                                           \
+            std::fprintf(stderr, "CHECK failed at %s:%d: %s (%s)\n", \
+                         __FILE__, __LINE__, #cond, msg);        \
+            ++failures;                                          \
+        }                                                        \
+    } while (0)
+
+// 持久化 page store：跨重启测试需要真的读回
+class FileStore : public PageStore {
+public:
+    explicit FileStore(std::string p) : path(std::move(p)) {}
+    ~FileStore() override = default;
+
+    Status open() {
+        fd_ = io::open_rw(path.c_str());
+        return fd_ >= 0 ? Status::Ok() : Status::Err("open " + path);
+    }
+    Status read(PageId id, std::vector<std::byte>& out) override {
+        out = std::vector<std::byte>(kPageSize, std::byte{0});
+        const uint64_t off = id * static_cast<uint64_t>(kPageSize);
+        const ssize_t n = io::pread(fd_, out.data(), kPageSize, off);
+        if (n < 0) return Status::Err("read failed");
+        return Status::Ok();
+    }
+    Status write(PageId id, const std::vector<std::byte>& data) override {
+        const uint64_t off = id * static_cast<uint64_t>(kPageSize);
+        const ssize_t n = io::pwrite(fd_, data.data(), data.size(), off);
+        if (n != static_cast<ssize_t>(data.size())) {
+            return Status::Err("write failed");
+        }
+        return Status::Ok();
+    }
+    Status sync() override {
+        return io::fsync(fd_) == 0 ? Status::Ok() : Status::Err("fsync failed");
+    }
+    int fd() const { return fd_; }
+
+private:
+    std::string path;
+    int fd_{-1};
+};
+
+// 人为放慢的 PageStore：write 每次 20ms，用来验证「异步检查点不阻塞调用方」
+// ——若检查点仍是同步的，6 个脏页就要 120ms 以上。
+class SlowStore : public PageStore {
+public:
+    Status read(PageId id, std::vector<std::byte>& out) override {
+        out = std::vector<std::byte>(kPageSize, std::byte{0});
+        return Status::Ok();
+    }
+    Status write(PageId id, const std::vector<std::byte>& data) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        pages[id] = data;
+        return Status::Ok();
+    }
+    Status sync() override { return Status::Ok(); }
+    std::map<PageId, std::vector<std::byte>> pages;
+};
+
+std::string read_page(BufferPool& pool, PageId id, size_t off, size_t n) {
+    Result<Page*> p = pool.fetch_page(id);
+    CHECK(p.ok());
+    if (!p.ok()) return std::string();
+    std::string s(reinterpret_cast<const char*>(p.value()->data.data()) + off, n);
+    CHECK(pool.unpin_page(id).ok());
+    return s;
+}
+
+DataChange ch(PageId page, size_t off, const std::string& o,
+              const std::string& n) {
+    DataChange c;
+    c.page_id = page;
+    c.offset_in_page = static_cast<uint32_t>(off);
+    c.old_value = std::vector<std::byte>(o.size(), std::byte{0});
+    c.new_value = std::vector<std::byte>(n.size(), std::byte{0});
+    if (!o.empty()) std::memcpy(c.old_value.data(), o.data(), o.size());
+    if (!n.empty()) std::memcpy(c.new_value.data(), n.data(), n.size());
+    return c;
+}
+
+// C1: 检查点编解码往返 + 排序确定性
+void test_encode_roundtrip(const std::string& base) {
+    CheckpointData d;
+    d.begin_lsn = 42;
+    for (uint64_t t : {7ull, 3ull, 11ull, 5ull}) {
+        TxnState st;
+        st.first_lsn = t * 10;
+        st.last_lsn = t * 10 + 5;
+        st.status = (t == 3) ? TxnStatus::kActive : TxnStatus::kCommitted;
+        d.att[t] = st;
+    }
+    d.dpt[100] = 11;
+    d.dpt[7] = 3;
+    d.dpt[55] = 900;
+
+    const auto enc = encode_checkpoint(d);
+    CHECK(enc.ok());
+    const auto dec = decode_checkpoint(enc.value());
+    CHECK(dec.ok());
+    CHECK(dec.value().begin_lsn == 42);
+    CHECK(dec.value().att.size() == 4);
+    CHECK(dec.value().dpt.size() == 3);
+    CHECK(dec.value().att.at(11).last_lsn == 115);
+    CHECK(dec.value().dpt.at(100) == 11);
+    CHECK(dec.value().dpt.at(7) == 3);
+
+    // 确定性：同样的状态必须编码成同样的字节（ATT 是 unordered_map，
+    // 若不排序，遍历顺序会随插入历史变化）
+    const auto enc2 = encode_checkpoint(d);
+    CHECK(enc2.ok());
+    CHECK_MSG(enc2.value() == enc.value(), "检查点编码必须是确定性的");
+
+    // 构造一个遍历顺序不同的等价对象，编码仍须一致
+    CheckpointData d2;
+    d2.begin_lsn = 42;
+    for (uint64_t t : {5ull, 11ull, 3ull, 7ull}) {
+        TxnState st;
+        st.first_lsn = t * 10;
+        st.last_lsn = t * 10 + 5;
+        st.status = (t == 3) ? TxnStatus::kActive : TxnStatus::kCommitted;
+        d2.att[t] = st;
+    }
+    d2.dpt[55] = 900;
+    d2.dpt[100] = 11;
+    d2.dpt[7] = 3;
+    const auto enc3 = encode_checkpoint(d2);
+    CHECK(enc3.ok());
+    CHECK_MSG(enc3.value() == enc.value(),
+              "插入顺序不同也应编码成相同字节（故必须排序）");
+
+    // 损坏输入必须报错
+    CHECK(!decode_checkpoint({}).ok());
+    CHECK(!decode_checkpoint(std::vector<std::byte>(23, std::byte{0})).ok());
+    std::vector<std::byte> bad = enc.value();
+    bad[0] = std::byte{0xFF};   // 破坏 magic
+    CHECK_MSG(!decode_checkpoint(bad).ok(), "坏 magic 必须报错");
+    bad = enc.value();
+    bad[4] = std::byte{0x09};   // 破坏 version
+    CHECK(!decode_checkpoint(bad).ok());
+    bad = enc.value();
+    bad.pop_back();             // 截断
+    CHECK_MSG(!decode_checkpoint(bad).ok(), "截断的 body 必须报错");
+}
+
+// C2: DPT 采集在刷盘前拿到全量页，刷盘后不再重复上报
+void test_collect_dpt_before_flush(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_dpt";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto store = std::unique_ptr<FileStore>(new FileStore(wal_dir + "/pages.dat"));
+    CHECK(store->open().ok());
+    BufferPool pool(std::move(store), BufferPoolOptions{16});
+
+    auto u1 = wal.append(RecordType::UPDATE, 1, kNullLsn,
+                         encode_data_change(ch(1, 0, "aaaa", "bbbb")));
+    CHECK(u1.ok());
+    CHECK(wal.flush(u1.value()).ok());
+    CHECK(apply_change(pool, ch(1, 0, "aaaa", "bbbb"), u1.value(), false).ok());
+
+    // 刷盘前：DPT 应含 page 1
+    const DirtyPageTable before = collect_dpt(pool);
+    CHECK_MSG(before.size() == 1, "刷盘前 DPT 应含 1 个脏页");
+    CHECK_MSG(before.at(1) == u1.value(), "DPT 的 recLSN 应等于首次变脏的 LSN");
+
+    // 刷盘后：页已干净，不再需要 redo
+    const auto fr = pool.flush_dirty(wal);
+    CHECK(fr.ok());
+    const DirtyPageTable after = collect_dpt(pool);
+    CHECK_MSG(after.empty(), "刷盘后不应再有脏页");
+
+    // 这正是「必须在刷盘前采集」的原因：采集顺序反了就只能拿到空表
+}
+
+// C3: 检查点必须先持久化 END 再刷页（write-ahead 规则）
+void test_checkpoint_end_durable_before_flush(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_wa";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto store = std::unique_ptr<FileStore>(new FileStore(wal_dir + "/pages.dat"));
+    CHECK(store->open().ok());
+    BufferPool pool(std::move(store), BufferPoolOptions{16});
+
+    auto u = wal.append(RecordType::UPDATE, 1, kNullLsn,
+                        encode_data_change(ch(1, 0, "aaaa", "bbbb")));
+    CHECK(u.ok());
+    CHECK(wal.flush(u.value()).ok());
+    CHECK(apply_change(pool, ch(1, 0, "aaaa", "bbbb"), u.value(), false).ok());
+
+    std::map<uint64_t, TxnState> att;
+    const Result<Lsn> ck = create_checkpoint(wal, pool, att);
+    CHECK(ck.ok());
+
+    // create_checkpoint 返回时 END 必须已持久化 —— 否则重启后找不到它
+    CHECK_MSG(wal.durable_lsn() >= ck.value(),
+              "检查点 END 必须已持久化才能返回");
+}
+
+// C4: 完整跨重启恢复 —— 已提交保留，未提交回滚
+void test_recover_across_restart(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_restart";
+    const std::string page_file = wal_dir + "/pages.dat";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    // ---- 第一次运行：事务 1 提交；手工造一个未提交事务（绕过 Transaction，
+    // 因为它的析构会 abort，那样测的是正常回滚而非崩溃）
+    const auto crash_txn = allocate_txn_id();
+    CHECK(crash_txn.ok());
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs1 = new FileStore(page_file);
+        CHECK(fs1->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs1), BufferPoolOptions{16});
+
+        // 已提交：page 1 → GOOD，并刷盘
+        auto t1 = allocate_txn_id();
+        CHECK(t1.ok());
+        {
+            Transaction a(wal, pool, t1.value());
+            CHECK(a.begin().ok());
+            CHECK(a.update(1, 0, "orig", 4, "GOOD").ok());
+            CHECK(a.commit().ok());
+        }
+        CHECK(pool.flush_dirty(wal).ok());
+
+        // 未提交：page 2 → LOST，只 append 不 commit
+        auto bg = wal.append(RecordType::BEGIN, crash_txn.value(), kNullLsn, {});
+        CHECK(bg.ok());
+        const DataChange c2 = ch(2, 0, "orig", "LOST");
+        auto up = wal.append(RecordType::UPDATE, crash_txn.value(), bg.value(),
+                             encode_data_change(c2));
+        CHECK(up.ok());
+        CHECK(wal.flush(up.value()).ok());
+        CHECK(apply_change(pool, c2, up.value(), false).ok());
+
+        std::map<uint64_t, TxnState> att;
+        att[crash_txn.value()].first_lsn = bg.value();
+        att[crash_txn.value()].last_lsn = up.value();
+        att[crash_txn.value()].status = TxnStatus::kActive;
+
+        const Result<Lsn> ck = create_checkpoint(wal, pool, att);
+        CHECK(ck.ok());
+        CHECK_MSG(ck.value() != kNullLsn, "应写出一条检查点");
+    }
+
+    // ---- 第二次运行：重启，检查点必须带出 ATT 与 DPT
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs2 = new FileStore(page_file);
+        CHECK(fs2->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs2), BufferPoolOptions{16});
+
+        bool has_ckpt = false;
+        const Result<CheckpointData> ck =
+            find_last_checkpoint(wal, wal.next_lsn(), &has_ckpt);
+        CHECK(ck.ok());
+        CHECK_MSG(has_ckpt, "应找到检查点");
+        CHECK_MSG(ck.value().att.count(crash_txn.value()) == 1,
+                  "检查点里应记着未提交事务");
+        CHECK_MSG(ck.value().dpt.count(2) == 1,
+                  "DPT 应含未落盘就被检查点记录下来的 page 2");
+    }
+}
+
+// C5: 真崩溃 —— 绕过 Transaction，重启后 recover() 必须撤销未提交改动
+void test_true_crash_restart(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_crash";
+    const std::string page_file = wal_dir + "/pages.dat";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    uint64_t crash_txn = 0;
+
+    // ---- 第一次运行
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs1 = new FileStore(page_file);
+        CHECK(fs1->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs1), BufferPoolOptions{16});
+
+        // 已提交：page 1 → GOOD
+        auto t1 = allocate_txn_id();
+        {
+            Transaction a(wal, pool, t1.value());
+            CHECK(a.begin().ok());
+            CHECK(a.update(1, 0, "orig", 4, "GOOD").ok());
+            CHECK(a.commit().ok());
+        }
+        CHECK(pool.flush_dirty(wal).ok());   // page 1 已落盘
+
+        // 未提交：page 2 → LOST，手工 append 以绕过 Transaction 的析构回滚
+        crash_txn = 9001;
+        auto bg = wal.append(RecordType::BEGIN, crash_txn, kNullLsn, {});
+        CHECK(bg.ok());
+        const DataChange c2 = ch(2, 0, "orig", "LOST");
+        auto up = wal.append(RecordType::UPDATE, crash_txn, bg.value(),
+                             encode_data_change(c2));
+        CHECK(up.ok());
+        CHECK(wal.flush(up.value()).ok());
+        // 只改内存页，**不** flush_dirty —— 页未落盘
+        CHECK(apply_change(pool, c2, up.value(), false).ok());
+
+        // 写检查点，DPT 应含 page 2（它在内存里是脏的）
+        std::map<uint64_t, TxnState> att;
+        att[crash_txn].first_lsn = bg.value();
+        att[crash_txn].last_lsn = up.value();
+        att[crash_txn].status = TxnStatus::kActive;
+
+        const Result<Lsn> ck = create_checkpoint(wal, pool, att);
+        CHECK_MSG(ck.ok(), "检查点应成功");
+
+        // 重读刚写的检查点，验证它确实记下了 page 2
+        bool rb_found = false;
+        const Result<CheckpointData> read_back =
+            find_last_checkpoint(wal, wal.next_lsn(), &rb_found);
+        CHECK(read_back.ok());
+        if (read_back.ok()) {
+            CHECK_MSG(read_back.value().dpt.count(2) == 1,
+                      "检查点的 DPT 应含未落盘的 page 2");
+        }
+        // 注意：create_checkpoint 内部会 flush_dirty，所以此时 page 2 已落盘
+        // 为 LOST —— 这正是需要 Undo 的原因。
+    }
+
+    // ---- 第二次运行：重启
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs2 = new FileStore(page_file);
+        CHECK(fs2->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs2), BufferPoolOptions{16});
+
+        // 重启后先看页的实际内容：page 2 落盘为 LOST（未回滚）
+        Result<Page*> probe = pool.fetch_page(2);
+        CHECK(probe.ok());
+        if (probe.ok()) {
+            const std::string s(
+                reinterpret_cast<const char*>(probe.value()->data.data()), 4);
+            CHECK_MSG(s == "LOST", "重启后 page 2 应是未回滚的值 LOST");
+            CHECK(pool.unpin_page(2).ok());
+        }
+
+        const Result<RecoveryReport> rep = recover(wal, pool);
+        CHECK_MSG(rep.ok(), "recover 应成功");
+        if (rep.ok()) {
+            CHECK_MSG(rep.value().used_checkpoint, "应使用检查点");
+            CHECK_MSG(rep.value().dpt_pages_at_start >= 1,
+                      "检查点应带来非空 DPT");
+            CHECK_MSG(rep.value().undo.txns_aborted == 1,
+                      "应回滚恰好 1 个未提交事务");
+            CHECK_MSG(rep.value().undo.records_undone == 1,
+                      "应回滚 1 条记录");
+        }
+
+        CHECK_MSG(read_page(pool, 2, 0, 4) == "orig",
+                  "崩溃恢复必须把未提交的改动撤销为原值");
+        CHECK_MSG(read_page(pool, 1, 0, 4) == "GOOD", "已提交数据必须保留");
+
+        const Result<FlushResult> fr = pool.flush_dirty(wal);
+        CHECK(fr.ok());
+    }
+}
+
+// C6: 没有检查点时 find_last_checkpoint 返回「空错误」而非报错
+void test_no_checkpoint(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_none";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto u = wal.append(RecordType::UPDATE, 1, kNullLsn,
+                        encode_data_change(ch(1, 0, "aaaa", "bbbb")));
+    CHECK(u.ok());
+    CHECK(wal.flush(u.value()).ok());
+
+    bool has_ckpt = true;   // 预置为真，验证函数会把它清成 false
+    const Result<CheckpointData> ck =
+        find_last_checkpoint(wal, wal.next_lsn(), &has_ckpt);
+    CHECK_MSG(ck.ok(), "无检查点时不应报错");
+    CHECK_MSG(!has_ckpt, "无检查点时 found 必须为 false");
+}
+
+// C7: 损坏的检查点必须报错，不能静默退回从头扫
+void test_corrupt_checkpoint_reports_error(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_corrupt";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    // 手工写一条 body 损坏的 CHECKPOINT_END
+    std::vector<std::byte> junk(30, std::byte{0xAB});
+    auto e = wal.append(RecordType::CHECKPOINT_END, 0, kNullLsn, junk);
+    CHECK(e.ok());
+    CHECK(wal.flush(e.value()).ok());
+
+    bool has_ckpt = false;
+    const Result<CheckpointData> ck =
+        find_last_checkpoint(wal, wal.next_lsn(), &has_ckpt);
+    CHECK_MSG(!ck.ok(), "损坏的检查点必须报错");
+    CHECK_MSG(!ck.error().empty(), "损坏必须带错误信息，不能是「从未有过」");
+    CHECK_MSG(!has_ckpt, "损坏的检查点不得被标记为可用");
+
+    // recover 也不能把它当「无检查点」处理
+    auto store = std::unique_ptr<FileStore>(new FileStore(wal_dir + "/p.dat"));
+    CHECK(store->open().ok());
+    BufferPool pool(std::move(store), BufferPoolOptions{8});
+    const Result<RecoveryReport> rep = recover(wal, pool);
+    CHECK_MSG(!rep.ok(), "recover 必须因损坏的检查点而失败");
+}
+
+// C8: 截断水位 —— 取检查点 redo 起点与活跃事务 first_lsn 的最小值
+void test_truncate_lsn(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_trunc";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto store = std::unique_ptr<FileStore>(new FileStore(wal_dir + "/p.dat"));
+    CHECK(store->open().ok());
+    BufferPool pool(std::move(store), BufferPoolOptions{16});
+
+    CheckpointData d;
+    d.begin_lsn = 5;
+    d.dpt[1] = 100;
+    d.dpt[2] = 50;          // 更小的 redo 起点
+    d.att[7].first_lsn = 20;  // 活跃事务更早
+    d.att[7].last_lsn = 25;
+    d.att[7].status = TxnStatus::kActive;
+    d.att[9].first_lsn = 30;
+    d.att[9].status = TxnStatus::kCommitted;   // 已结束，不约束截断
+
+    const Result<Lsn> t = compute_truncate_lsn(wal, &d);
+    CHECK(t.ok());
+    CHECK_MSG(t.value() == 20,
+              "截断水位应是 min(redo 起点 50, 活跃事务 first_lsn 20) = 20");
+
+    // 没有检查点、没有活跃事务 → 无水位（不截断任何东西）
+    const Result<Lsn> t2 = compute_truncate_lsn(wal, nullptr);
+    CHECK(t2.ok());
+    CHECK_MSG(t2.value() == kNullLsn, "无检查点时不应给出截断水位");
+}
+
+// C11: 检查点 DPT 为空时，redo 起点必须回退到检查点本身
+//
+// 这是一个真实的数据丢失路径。ARIES 的规定是：
+//     redo 起点 = DPT 中最小的 recLSN；**DPT 为空时从 begin_checkpoint 起**
+//
+// 若实现只写 `redo_start = min(DPT)`，DPT 为空就得到 kNullLsn，redo 直接
+// 什么都不做——于是「检查点之后提交、且页未刷盘」的事务被静默丢弃。
+void test_empty_dpt_redo_starts_at_checkpoint(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_empty_dpt";
+    const std::string page_file = wal_dir + "/pages.dat";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    const auto good = allocate_txn_id();
+    CHECK(good.ok());
+
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        // 检查点时**没有任何脏页** → DPT 为空
+        // 先把页写成 "orig"，使后续断言有意义
+        {
+            const auto seed = allocate_txn_id();
+            CHECK(seed.ok());
+            Transaction t(wal, pool, seed.value());
+            CHECK(t.begin().ok());
+            CHECK(t.update(1, 0, "zzzz", 4, "orig").ok());
+            CHECK(t.commit().ok());
+            CHECK(pool.flush_dirty(wal).ok());   // 落盘后 DPT 又空了
+        }
+        std::map<uint64_t, TxnState> empty;
+        const Result<Lsn> ck = create_checkpoint(wal, pool, empty);
+        CHECK(ck.ok());
+
+        bool found = false;
+        const Result<CheckpointData> back =
+            find_last_checkpoint(wal, wal.next_lsn(), &found);
+        CHECK(found);
+        CHECK(back.ok());
+        CHECK_MSG(back.value().dpt.empty(),
+                  "本用例要求检查点 DPT 为空（否则测不到空 DPT 分支）");
+
+        // 检查点**之后**提交一个事务，但页不刷盘（模拟崩溃）
+        {
+            Transaction t(wal, pool, good.value());
+            CHECK(t.begin().ok());
+            CHECK(t.update(1, 0, "orig", 4, "GOOD").ok());
+            CHECK(t.commit().ok());   // 已提交且已 fsync
+        }
+        // 故意不 flush_dirty
+    }
+
+    // 重启恢复：已提交的数据必须在页上
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        // 重启后页上还是原值（未刷盘）
+        Result<Page*> probe = pool.fetch_page(1);
+        CHECK(probe.ok());
+        if (probe.ok()) {
+            const std::string s(
+                reinterpret_cast<const char*>(probe.value()->data.data()), 4);
+            CHECK_MSG(s == "orig", "重启后页应仍是未刷盘的原值");
+            CHECK(pool.unpin_page(1).ok());
+        }
+
+        const Result<RecoveryReport> rep = recover(wal, pool);
+        CHECK_MSG(rep.ok(), "recover 应成功");
+        if (rep.ok()) {
+            CHECK_MSG(rep.value().redo.applied >= 1,
+                      "空 DPT 时 redo 必须从检查点起重放（applied=" +
+                          std::to_string(rep.value().redo.applied) + "）");
+        }
+        CHECK_MSG(read_page(pool, 1, 0, 4) == "GOOD",
+                  "已提交数据绝不能丢失：空 DPT 时 redo 起点须回退到检查点");
+    }
+}
+
+// C12: 异步检查点 —— 后台执行，不阻塞调用方
+//
+// 用慢速 PageStore（write 每次 20ms）放大效果：6 个脏页同步刷要 120ms 以上。
+// 若 create_checkpoint 是同步的，request_checkpoint 返回前就已经刷完了。
+void test_async_checkpoint_non_blocking(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_async";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+    auto* store = new SlowStore();
+    BufferPool pool(std::unique_ptr<PageStore>(store), BufferPoolOptions{16});
+    LockManager lm;
+
+    for (PageId p = 1; p <= 6; ++p) {
+        auto tid = allocate_txn_id();
+        CHECK(tid.ok());
+        Transaction t(wal, pool, tid.value(), lm);
+        CHECK(t.begin().ok());
+        const std::string nv = "P" + std::to_string(p) + "00";
+        CHECK(t.update(p, 0, "aaaa", 4, nv.c_str()).ok());
+        CHECK(t.commit().ok());
+    }
+
+    {
+        CheckpointManager mgr(wal, pool);
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(mgr.request_checkpoint().ok());
+        const auto t1 = std::chrono::steady_clock::now();
+        // 请求本身只应做「置位 + 起线程」，不该包含刷页
+        const auto req_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+        CHECK_MSG(req_ms < 50,
+                  "request_checkpoint 不应同步刷页，实际耗时 " +
+                      std::to_string(req_ms) + "ms");
+
+        const Status done = mgr.wait_for_idle(20000);
+        CHECK_MSG(done.ok(), done.ok() ? "" : ("异步检查点超时: " + done.error()).c_str());
+        CHECK_MSG(mgr.checkpoints_completed() >= 1, "应至少完成一次检查点");
+        CHECK_MSG(mgr.checkpoints_failed() == 0,
+                  "检查点不应失败: " + mgr.last_error());
+        CHECK_MSG(wal.durable_lsn() > 0, "检查点应已把 WAL 刷到位");
+    }
+
+    // 周期模式：起 → 自动跑几次 → 停
+    {
+        CheckpointManager mgr(wal, pool);
+        CHECK(mgr.start_periodic(50).ok());
+        CHECK_MSG(!mgr.start_periodic(50).ok(), "重复启动应被拒绝");
+        CHECK(mgr.wait_for_idle(20000).ok() ||
+              mgr.checkpoints_completed() > 0);
+        // 等它自己跑几轮
+        for (int i = 0; i < 200 && mgr.checkpoints_completed() < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK_MSG(mgr.checkpoints_completed() >= 2,
+                  "周期检查点应自动执行多次，实际 " +
+                      std::to_string(mgr.checkpoints_completed()));
+        CHECK(mgr.stop().ok());
+        const size_t after_stop = mgr.checkpoints_completed();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK_MSG(mgr.checkpoints_completed() == after_stop,
+                  "stop() 之后不应再执行检查点");
+    }
+}
+
+// C13: 检查点必须记录「正在运行的事务」—— 否则恢复无法撤销它
+//
+// 这不是优化问题，而是正确性问题：
+//   事务 T 的 BEGIN 早于检查点 → 检查点之后的增量扫描看不到 T
+//   若检查点的 ATT 里也没有 T → 恢复认为没有活跃事务
+//   → Redo 之后不 Undo → **T 的未提交改动留在页上，变成可见数据**
+//
+// 修复方式：进程内事务表（txn_registry.h），Transaction 在 begin 时登记、
+// 每次 append 后更新 last_lsn、commit/abort 时注销；CheckpointManager
+// 从它取真实 ATT。
+void test_checkpoint_records_running_txn(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_running";
+    const std::string page_file = wal_dir + "/pages.dat";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    const auto t1 = allocate_txn_id();
+    CHECK(t1.ok());
+
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+        LockManager lm;
+
+        // 事务 1：提交并刷盘（干净基线）
+        {
+            Transaction a(wal, pool, t1.value(), lm);
+            CHECK(a.begin().ok());
+            CHECK(a.update(1, 0, "zzzz", 4, "GOOD").ok());
+            CHECK(a.commit().ok());
+        }
+        CHECK(pool.flush_dirty(wal).ok());
+
+        // 事务 2：begin 后跨过检查点，仍在运行
+        const auto t2 = allocate_txn_id();
+        CHECK(t2.ok());
+        //
+        // **故意 new 之后不 delete** —— 这就是「崩溃」。
+        //
+        // 栈上 Transaction 离开作用域时析构会 abort：回滚全部改动、写 CLR、
+        // 写 ABORT。那样测到的是「运行时正常回滚」，而不是崩溃恢复，
+        // 而且日志里已经出现 ABORT，恢复时本就无事可做 —— 断言会假通过。
+        // 只有让对象连同其锁一起随进程一起消失，才是真正的崩溃现场。
+        auto* b = new Transaction(wal, pool, t2.value(), lm);
+        CHECK(b->begin().ok());
+        CHECK(b->update(2, 0, "orig", 4, "LOST").ok());
+
+        // 检查点走真实路径：CheckpointManager 从进程内事务表取 ATT。
+        // 若 ATT 是空的，恢复就会漏掉事务 2。
+        {
+            CheckpointManager mgr(wal, pool);
+            CHECK(mgr.request_checkpoint().ok());
+            CHECK(mgr.wait_for_idle(20000).ok());
+            CHECK_MSG(mgr.checkpoints_completed() >= 1, "检查点应完成一次");
+            CHECK_MSG(mgr.checkpoints_failed() == 0,
+                      "检查点不应失败: " + mgr.last_error());
+        }
+
+        bool found = false;
+        const Result<CheckpointData> back =
+            find_last_checkpoint(wal, wal.next_lsn(), &found);
+        CHECK(found);
+        CHECK(back.ok());
+        CHECK_MSG(back.ok() && back.value().att.count(t2.value()) == 1,
+                  "检查点的 ATT 必须记着仍在运行的事务 2");
+
+        // 事务 2 再写一条（检查点之后），然后「崩溃」
+        CHECK(b->update(2, 4, "more", 4, "MORE").ok());
+        // 页已落盘但事务未提交 —— 最危险的状态
+        CHECK(pool.flush_dirty(wal).ok());
+        (void)b;   // 故意泄漏，见上
+    }
+    // 作用域结束：WalEngine 与 BufferPool 一起销毁。磁盘上留下的是
+    // 「未提交的改动已经刷进页文件、事务 2 的日志停在 UPDATE、
+    // 没有 COMMIT 也没有 ABORT」—— 正是需要 Undo 的崩溃现场。
+
+    // 重启恢复：事务 2 的两处改动都必须被撤销
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        const Result<RecoveryReport> rep = recover(wal, pool);
+        CHECK_MSG(rep.ok(), rep.ok() ? "" : ("recover 失败: " + rep.error()).c_str());
+        if (rep.ok()) {
+            CHECK_MSG(rep.value().undo.txns_aborted == 1,
+                      "恢复必须回滚恰好 1 个未提交事务，实际 " +
+                          std::to_string(rep.value().undo.txns_aborted));
+        }
+        CHECK_MSG(read_page(pool, 1, 0, 4) == "GOOD", "已提交数据必须保留");
+        CHECK_MSG(read_page(pool, 2, 0, 8) == "origmore",
+                  "未提交事务的全部改动都必须被撤销回原值");
+    }
+}
+
+// C10: 崩溃发生在「BEGIN 之前」—— 那时什么都没有，不该凭空造出事务
+//
+// 上一条检查点快照的 ATT 里没有该事务，且崩溃前的记录里也没有它的 BEGIN。
+// 若恢复时凭「页是脏的」就造出一个事务，Undo 会从错误的 first_lsn 起步。
+void test_crash_before_begin(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_nobegin";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    const uint64_t phantom = 7777;
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(wal_dir + "/p.dat");
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        // 检查点：ATT 为空
+        std::map<uint64_t, TxnState> empty;
+        const Result<Lsn> ck = create_checkpoint(wal, pool, empty);
+        CHECK(ck.ok());
+
+        // 事务 7777 只有 UPDATE 没有 BEGIN —— 日志不完整
+        const DataChange c = ch(9, 0, "orig", "GHOST");
+        auto up = wal.append(RecordType::UPDATE, phantom, kNullLsn,
+                             encode_data_change(c));
+        CHECK(up.ok());
+        CHECK(wal.flush(up.value()).ok());
+        CHECK(apply_change(pool, c, up.value(), false).ok());
+
+        const AnalysisResult an = analyze(wal, 1, wal.next_lsn());
+        CHECK_MSG(an.broken_chains >= 1,
+                  "缺少 BEGIN 的事务必须被记为链断裂");
+        CHECK_MSG(an.active_txns.count(phantom) == 0,
+                  "绝不能凭 UPDATE 凭空造出事务条目");
+    }
+
+    // recover 必须因日志不完整而拒绝，而不是「猜一个状态恢复」
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(wal_dir + "/p.dat");
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        const Result<RecoveryReport> rep = recover(wal, pool);
+        CHECK_MSG(!rep.ok(), "日志不完整时 recover 必须拒绝");
+    }
+}
+
+// C9: 检查点后新增的事务与新脏页能被增量 Analysis 接上
+void test_checkpoint_then_more_work(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_incr";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    uint64_t late_txn = 0;
+    Lsn ckpt_lsn = 0;
+
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(wal_dir + "/p.dat");
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        // 检查点时没有活跃事务
+        std::map<uint64_t, TxnState> empty;
+        const Result<Lsn> ck = create_checkpoint(wal, pool, empty);
+        CHECK(ck.ok());
+        // create_checkpoint 返回的是 **CHECKPOINT_END** 的 LSN；
+        // Analysis 起点是 **CHECKPOINT_BEGIN + 1**，两者相差 1（BEGIN 在前）。
+        // 所以断言不能拿 END 的 LSN 推算——必须用检查点里记录的 begin_lsn。
+        bool f1 = false;
+        const Result<CheckpointData> back =
+            find_last_checkpoint(wal, wal.next_lsn(), &f1);
+        CHECK(f1);
+        CHECK(back.ok());
+        ckpt_lsn = back.value().begin_lsn;
+        CHECK(ckpt_lsn != kNullLsn);
+
+        // 检查点之后才有事务 —— 增量 Analysis 必须发现它
+        late_txn = 9002;
+        auto bg = wal.append(RecordType::BEGIN, late_txn, kNullLsn, {});
+        CHECK(bg.ok());
+        const DataChange c = ch(3, 0, "orig", "LATE");
+        auto up = wal.append(RecordType::UPDATE, late_txn, bg.value(),
+                             encode_data_change(c));
+        CHECK(up.ok());
+        CHECK(wal.flush(up.value()).ok());
+        CHECK(apply_change(pool, c, up.value(), false).ok());
+
+        // Analysis 从检查点之后开始，必须能看到 late_txn
+        const AnalysisResult an = analyze(wal, ckpt_lsn + 1, wal.next_lsn());
+        CHECK_MSG(an.active_txns.count(late_txn) == 1,
+                  "检查点之后的事务必须被增量 Analysis 发现");
+    }
+
+    // 重启：recover 应回滚它
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(wal_dir + "/p.dat");
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        const Result<RecoveryReport> rep = recover(wal, pool);
+        CHECK(rep.ok());
+        if (rep.ok()) {
+            CHECK_MSG(rep.value().analysis_start == ckpt_lsn + 1,
+                      "Analysis 应从检查点之后开始");
+            CHECK_MSG(rep.value().undo.txns_aborted == 1,
+                      "检查点之后新增的事务也必须被回滚");
+        }
+        CHECK_MSG(read_page(pool, 3, 0, 4) == "orig",
+                  "检查点之后的未提交改动也必须撤销");
+    }
+}
+
+// C14: 检查点恰好落在 commit() 的两步之间
+//
+// commit() 先 append COMMIT，再把事务从注册表摘除。检查点若正好插在两步
+// 之间，ATT 快照里就是一个「已提交但仍在表里」的事务。若 Analysis 不把
+// 它剔除出 ATT，恢复就会去 Undo 一个已提交事务 —— 把已提交数据改回去，
+// 而这次回滚没有人会再撤销：数据静默丢失，而且报告里看不出异常。
+void test_checkpoint_with_committed_txn_not_undone(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_committing";
+    const std::string page_file = wal_dir + "/pages.dat";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    const auto committed = allocate_txn_id();
+    const auto crash_txn = allocate_txn_id();
+    CHECK(committed.ok());
+    CHECK(crash_txn.ok());
+
+    Lsn crash_begin = kNullLsn;
+    Lsn crash_update = kNullLsn;
+
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        // ---- 事务 1 正常提交：page 1 → GOOD
+        {
+            Transaction a(wal, pool, committed.value());
+            CHECK(a.begin().ok());
+            CHECK(a.update(1, 0, "orig", 4, "GOOD").ok());
+            CHECK(a.commit().ok());
+        }
+        CHECK(pool.flush_dirty(wal).ok());
+
+        // ---- 事务 2 未提交：page 2 → LOST，刷盘后崩溃
+        const auto bg = wal.append(RecordType::BEGIN, crash_txn.value(),
+                                   kNullLsn, {});
+        CHECK(bg.ok());
+        crash_begin = bg.value();
+        const DataChange c2 = ch(2, 0, "orig", "LOST");
+        const auto up = wal.append(RecordType::UPDATE, crash_txn.value(),
+                                   crash_begin, encode_data_change(c2));
+        CHECK(up.ok());
+        crash_update = up.value();
+        CHECK(wal.flush(crash_update).ok());
+        CHECK(apply_change(pool, c2, crash_update, false).ok());
+        CHECK(pool.flush_dirty(wal).ok());
+
+        // ---- 手工构造「commit 的两步之间」的快照：
+        // 事务 1 的 COMMIT 已经持久化，但它仍在注册表里；事务 2 正常活跃。
+        const AnalysisResult done = analyze(wal, 1, wal.next_lsn());
+        Lsn commit_lsn = kNullLsn;
+        for (const Lsn l : done.commit_lsns) commit_lsn = l;
+        CHECK_MSG(commit_lsn != kNullLsn, "事务 1 的 COMMIT 必须已持久化");
+
+        std::map<uint64_t, TxnState> att;
+        TxnState done_st;
+        done_st.first_lsn = 1;   // 事务 1 的 BEGIN
+        done_st.last_lsn = commit_lsn;
+        done_st.commit_lsn = commit_lsn;
+        done_st.status = TxnStatus::kCommitted;
+        att[committed.value()] = done_st;
+        att[crash_txn.value()].first_lsn = crash_begin;
+        att[crash_txn.value()].last_lsn = crash_update;
+        att[crash_txn.value()].status = TxnStatus::kActive;
+
+        const Result<Lsn> ck = create_checkpoint(wal, pool, att);
+        CHECK(ck.ok());
+    }
+
+    // 崩溃 → 恢复：只回滚事务 2；事务 1 的已提交数据必须原样保留
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        const Result<RecoveryReport> rep = recover(wal, pool);
+        CHECK_MSG(rep.ok(), rep.ok() ? "" : ("recover 失败: " + rep.error()).c_str());
+        if (rep.ok()) {
+            CHECK_MSG(rep.value().undo.txns_aborted == 1,
+                      "只能回滚未提交的事务 2，实际回滚 " +
+                          std::to_string(rep.value().undo.txns_aborted) +
+                          " 个（回滚已提交事务 = 已提交数据被改回去）");
+        }
+        CHECK_MSG(read_page(pool, 1, 0, 4) == "GOOD",
+                  "快照里已提交的事务绝不能被 Undo —— 已提交数据必须保留");
+        CHECK_MSG(read_page(pool, 2, 0, 4) == "orig",
+                  "未提交事务的改动必须被撤销回原值");
+    }
+}
+
+// C15: ATT 的采集点必须晚于 CHECKPOINT_BEGIN 的 LSN
+//
+// 这是静默数据泄漏的时序前提。若在 append CHECKPOINT_BEGIN **之前**采集：
+//
+//     t0  采集 ATT —— 事务 T 还不在表里
+//     t1  T 的 BEGIN 落日志，LSN = L < K
+//     t2  append CHECKPOINT_BEGIN，LSN = K
+//
+// 恢复的 Analysis 从 K+1 起扫，扫不到 L；ATT 里也没有 T → 恢复漏掉 T，
+// 它的未提交改动就留在页上变成可见数据。
+//
+// 本用例用 AttProvider 回调精确观测采集时刻：provider 被调用的那一刻追加一条
+// 标记记录。标记的 LSN 必须大于检查点的 begin_lsn —— 这直接证明采集发生在
+// CHECKPOINT_BEGIN 落盘**之后**。若有人把采集挪回之前，这里立刻失败。
+void test_att_captured_after_checkpoint_begin(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_att_order";
+    const std::string page_file = wal_dir + "/pages.dat";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    const auto t1 = allocate_txn_id();
+    CHECK(t1.ok());
+
+    Lsn provider_marker = kNullLsn;
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        // 事务 1：只 begin，不提交 —— 检查点时它必须出现在 ATT 里
+        auto* a = new Transaction(wal, pool, t1.value());
+        CHECK(a->begin().ok());
+        CHECK(a->update(1, 0, "orig", 4, "LIVE").ok());
+
+        const Result<Lsn> ck = create_checkpoint(
+            wal, pool, [&](WalEngine& w) -> std::map<uint64_t, TxnState> {
+                // provider 被调用的确切时刻：追加一条标记记录。
+                // 注意用的是 txn_id = 0（非事务记录），不污染 ATT。
+                const auto m = w.append(RecordType::NOP, 0, kNullLsn, {});
+                CHECK(m.ok());
+                provider_marker = m.ok() ? m.value() : kNullLsn;
+                return w.txn_registry().snapshot();
+            });
+        CHECK(ck.ok());
+
+        bool found = false;
+        const Result<CheckpointData> back =
+            find_last_checkpoint(wal, wal.next_lsn(), &found);
+        CHECK(found);
+        CHECK(back.ok());
+        if (back.ok()) {
+            CHECK_MSG(provider_marker > back.value().begin_lsn,
+                      "ATT 的采集点必须晚于 CHECKPOINT_BEGIN 的 LSN（标记 " +
+                          std::to_string(provider_marker) + " vs begin_lsn " +
+                          std::to_string(back.value().begin_lsn) +
+                          "）；否则采集之后才 BEGIN 的事务会被恢复漏掉");
+            CHECK_MSG(back.value().att.count(t1.value()) == 1,
+                      "检查点的 ATT 必须含仍在运行的事务 1");
+        }
+        (void)a;   // 故意泄漏：模拟崩溃
+    }
+    std::filesystem::remove_all(wal_dir, ec);
+}
+
+// C16: 检查点与事务并发时，恢复必须仍然成功
+//
+// C15 用回调精确验证了采集顺序；本用例走真实并发路径：多个事务线程不断
+// begin/update/commit|abort，同时检查点线程不停打检查点。
+//
+// 判据是 `recover()` 必须成功。若采集被挪回 CHECKPOINT_BEGIN 之前，就会出现
+// 「BEGIN 的 LSN < K、但事务不在采集到的 ATT 里」：增量 Analysis 从 K+1 起扫
+// 扫不到那条 BEGIN，于是判为链断裂 → `recover()` **拒绝恢复**。
+// 一个完全正常的并发时序就会让数据库起不来。
+//
+// 注意本用例是概率性的：只有恰好有事务的 BEGIN 落进那个窗口才会触发。
+// C15 负责确定性地钉住顺序，本用例负责在真实并发下兜底。
+void test_checkpoint_concurrent_with_transactions(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_concurrent";
+    const std::string page_file = wal_dir + "/pages.dat";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    constexpr int kWorkers = 4;
+    constexpr int kIters = 25;
+    std::atomic<int> failures_here{0};
+
+    // 每个事务独占一页，于是恢复后每页的内容是确定的：
+    //   提交 → "CCCC"（after-image 保留）
+    //   回滚 → "0000"（before-image 恢复）
+    //   **崩溃时仍活跃 → 必须被 Undo 成 "0000"**
+    //
+    // after-image 刻意取可区分的值：回滚的写 "AAAA"、泄漏的写 "ZZZZ"。
+    // 恢复后任何一页读到 "AAAA" 或 "ZZZZ"，就是**未提交数据留在盘上**——
+    // 没有错误信号，正是这个用例要抓的东西。
+    //
+    // 关键设计：约 1/4 的事务被**故意泄漏**（new 之后不 delete），于是崩溃时
+    // 它们仍在运行。此时检查点的 ATT 是它们唯一的救命稻草：漏记就等于放弃
+    // 回滚。若所有事务都规规矩矩结束，崩溃时没有活跃事务，ATT 写错也无所谓
+    // —— 那样这个用例对 ATT 缺陷毫无鉴别力。
+    const int kPages = kWorkers * kIters;
+    std::vector<int> expect;   // 0 = 应为 "0000"，1 = 应为 "CCCC"
+    expect.assign(static_cast<size_t>(kPages), 0);
+
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{32});
+
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> workers;
+
+        for (int w = 0; w < kWorkers; ++w) {
+            workers.emplace_back([&, w]() {
+                for (int i = 0; i < kIters; ++i) {
+                    const auto tid = allocate_txn_id();
+                    if (!tid.ok()) {
+                        ++failures_here;
+                        return;
+                    }
+                    // 堆上分配：泄漏分支必须能跳过析构（析构会 abort）
+                    std::unique_ptr<Transaction> t(
+                        new Transaction(wal, pool, tid.value()));
+                    // 一事务一页，互不干扰：这样恢复后的页内容是确定的
+                    const int slot = w * kIters + i;
+                    const PageId page = static_cast<PageId>(1 + slot);
+                    // 每 4 个里泄漏一个：崩溃时它们仍在运行
+                    const bool leak = ((i % 4) == 2);
+                    const bool will_abort = ((w + i) % 3 == 0);
+                    if (!t->begin().ok()) {
+                        ++failures_here;
+                        continue;
+                    }
+                    const std::string before = "0000";
+                    // 泄漏的事务写一个独一无二的标记值，便于事后分辨
+                    const std::string after =
+                        will_abort ? "AAAA" : (leak ? "ZZZZ" : "CCCC");
+                    if (!t->update(page, 0, before.data(), before.size(),
+                                  after.data()).ok()) {
+                        ++failures_here;
+                        continue;
+                    }
+                    expect[static_cast<size_t>(slot)] = (will_abort || leak) ? 0 : 1;
+                    if (leak) {
+                        // **故意泄漏**：不 commit、不 abort、不 delete。
+                        // 栈上/unique_ptr 持有的 Transaction 析构时会 abort，
+                        // 那样测到的就是「运行时正常回滚」而不是「崩溃时仍未
+                        // 提交」—— 后者才是 ATT 要负责的场景。
+                        t.release();
+                        continue;
+                    }
+                    if (will_abort) {
+                        (void)t->abort();
+                    } else if (!t->commit().ok()) {
+                        ++failures_here;
+                    }
+                }
+            });
+        }
+
+        // 检查点线程：全程不停打检查点
+        std::thread ckpt([&]() {
+            while (!stop.load()) {
+                const Result<Lsn> r = create_checkpoint(wal, pool);
+                if (!r.ok()) ++failures_here;
+            }
+        });
+
+        for (auto& t : workers) t.join();
+        stop.store(true);
+        ckpt.join();
+
+        // 收尾必须有一个成功的检查点，否则恢复没有起点
+        CHECK(create_checkpoint(wal, pool).ok());
+    }
+    CHECK_MSG(failures_here.load() == 0,
+              "并发阶段出现 " + std::to_string(failures_here.load()) +
+                  " 次失败");
+
+    // 崩溃 → 恢复。必须成功；若 ATT 漏记，会有事务的 BEGIN 落在
+    // CHECKPOINT_BEGIN 之前而增量扫描又看不到它，恢复会拒绝。
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{32});
+
+        const Result<RecoveryReport> rep = recover(wal, pool);
+        CHECK_MSG(rep.ok(),
+                  rep.ok() ? "" : ("并发检查点后恢复失败: " + rep.error()).c_str());
+
+        // 恢复必须幂等：第二次不应再回滚任何东西
+        if (rep.ok()) {
+            const Result<RecoveryReport> again = recover(wal, pool);
+            CHECK(again.ok());
+            if (again.ok()) {
+                CHECK_MSG(again.value().undo.txns_aborted == 0,
+                          "恢复必须幂等：第二次不应再回滚事务，实际 " +
+                              std::to_string(again.value().undo.txns_aborted));
+            }
+        }
+
+        // 逐页核对：任何读到 "AAAA"（回滚的 after-image）或 "ZZZZ"（泄漏事务的
+        // after-image）的页，都是未提交数据留在了盘上
+        int leaked = 0;
+        std::string first_leak;
+        for (int slot = 0; slot < kPages; ++slot) {
+            const std::string got =
+                read_page(pool, static_cast<PageId>(1 + slot), 0, 4);
+            const std::string want =
+                expect[static_cast<size_t>(slot)] == 1 ? "CCCC" : "0000";
+            if (got == "AAAA" || got == "ZZZZ") {
+                if (leaked == 0) {
+                    first_leak = "page " + std::to_string(1 + slot) +
+                                 "=\"" + got + "\"";
+                }
+                ++leaked;
+            } else if (got != want) {
+                CHECK_MSG(false,
+                          ("page " + std::to_string(1 + slot) + " 期望 \"" +
+                           want + "\" 实际 \"" + got + "\"").c_str());
+            }
+        }
+        CHECK_MSG(leaked == 0,
+                  "有 " + std::to_string(leaked) +
+                      " 页残留未提交数据（首个：" + first_leak +
+                      "）—— ATT 漏记了崩溃时仍在运行的事务，或恢复漏回滚");
+    }
+    std::filesystem::remove_all(wal_dir, ec);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string base = (argc > 1) ? argv[1] : std::string("ckpt_data");
+
+    struct Case {
+        const char* name;
+        void (*fn)(const std::string&);
+    };
+    const Case cases[] = {
+        {"encode_roundtrip", test_encode_roundtrip},
+        {"collect_dpt_before_flush", test_collect_dpt_before_flush},
+        {"checkpoint_end_durable_before_flush",
+         test_checkpoint_end_durable_before_flush},
+        {"recover_across_restart", test_recover_across_restart},
+        {"true_crash_restart", test_true_crash_restart},
+        {"no_checkpoint", test_no_checkpoint},
+        {"corrupt_checkpoint_reports_error", test_corrupt_checkpoint_reports_error},
+        {"truncate_lsn", test_truncate_lsn},
+        {"crash_before_begin", test_crash_before_begin},
+        {"checkpoint_records_running_txn", test_checkpoint_records_running_txn},
+        {"att_captured_after_checkpoint_begin",
+         test_att_captured_after_checkpoint_begin},
+        {"checkpoint_concurrent_with_transactions",
+         test_checkpoint_concurrent_with_transactions},
+        {"checkpoint_with_committed_txn_not_undone",
+         test_checkpoint_with_committed_txn_not_undone},
+        {"empty_dpt_redo_starts_at_checkpoint",
+         test_empty_dpt_redo_starts_at_checkpoint},
+        {"async_checkpoint_non_blocking", test_async_checkpoint_non_blocking},
+        {"checkpoint_then_more_work", test_checkpoint_then_more_work},
+    };
+
+    for (const Case& c : cases) {
+        const int before = failures;
+        c.fn(base);
+        std::printf("  %-38s %s\n", c.name,
+                    failures == before ? "ok" : "FAILED");
+        std::fflush(stdout);
+    }
+
+    if (failures != 0) {
+        std::fprintf(stderr, "CKPT TESTS FAILED: %d checks\n", failures);
+        return 1;
+    }
+    std::printf("CKPT TESTS OK\n");
+    return 0;
+}
