@@ -204,6 +204,9 @@ C++17 相比 C++20 缺少以下特性，方案中需替代：
 23. **Windows 上先关引擎再删目录**：`std::filesystem::remove_all` 对仍有打开句柄的
     文件会抛 `filesystem_error`；测试里没人接 → `terminate` → `0xC0000409`。
     表现为「用例跑完却崩在最后一行」，与真实缺陷极难区分。
+24. **注入点的异常未必传播到调用方**：写在写线程里的 `FAULT_POINT` 会被
+    `FlushCoordinator` 就地捕获并转成 flush 错误。判定「是否触发」要用
+    `FaultInjector::is_armed()`，靠 `try/catch` 会误判成「注入点不存在」。
 17. **索引偏移只属于它所在的那一段**：跨段范围读时只有第一个相交的历史段能
    用索引前移起点。把一段的偏移套用到别的段文件上，会 seek 到记录中间，
    报出 `record magic mismatch` 这种看似数据损坏实为用错索引的错误
@@ -1023,6 +1026,37 @@ Undo 起点全部失效——**且没有任何错误信号**。
 
 变异测试：去掉「空段时取上一段 last_lsn」这一行 → 第 3 条失败，实际 LSN 为 1。
 
+#### 滚动路径上的崩溃注入点
+
+`tests/fault_test.cpp` 的 `test_crash_at_all_roll_points` 覆盖三个此前完全没有
+注入点的边界：
+
+| 注入点 | 崩溃后的磁盘状态 |
+|---|---|
+| `wal_roll_after_new_file_created` | 新段文件已建、段头未写 ⇒ 比段头还短 |
+| `wal_roll_after_manifest_append` | 旧段清单已追加、段头未写 ⇒ 清单与目录一致但最新段是空的 |
+| `wal_roll_after_header_before_fsync` | 段头已写、未 fsync ⇒ 文件可能短于段头，也可能刚好完整 |
+
+每个注入点的判据：`open()` 必须成功；崩溃前已 flush 的记录一条不少且**字节逐条
+不变**；存活 LSN 必须是从 1 起的**连续一段**（尾部允许丢，中间空洞才危险）；
+必须能继续追加且新 LSN 不撞号。
+
+#### 两处修复守的是不同路径
+
+| 修复 | 守的路径 | 去掉后被谁抓到 |
+|---|---|---|
+| `scan_segment` 容忍短文件 | 无清单时 `open()` 的全量扫描 | `empty_rolled_segment_recovers` |
+| `roll_to_locked` 重建段头 | 有清单时 `open()` 直接进 `roll_to_locked` | 滚动注入点（表现为**挂起**） |
+
+有清单时 `open()` 跳过全量扫描，短文件只经 `roll_to_locked`，所以第一处修复在
+那条路径上完全看不见。反过来只留第一处而不重建段头，则 `write_off_` 停在 0，
+下一条记录写进段头位置把段头覆盖，写线程随之死锁（实测为挂起）。
+
+> 注入点位于**写线程**里（滚动发生在写线程上），而 `FlushCoordinator` 自己捕获
+> `FaultTriggered` 并转成 flush 错误，异常**不会**传播到调用方的 `try`。因此判定
+> 「是否触发」要用 `FaultInjector::is_armed()`（命中后自我解除武装），而不是靠捕获
+> 异常——否则会误判成「注入点不存在」。
+
 ### 7.6.3 `truncate` 必须同时停写线程并回退分配器 `[已实现]`
 
 `truncate` 改两件事：砍掉文件尾、让 LSN 从截断点重新开始。这两件事**都影响正在
@@ -1798,7 +1832,7 @@ ctest --test-dir build -C Release --output-on-failure
 |------|------|
 | `wal_smoke` | append / flush / scan / recover / truncate 基本通路 |
 | `wal_recovery_test` | 16 个用例，逐个计时输出 |
-| `wal_fault_test` | 5 个崩溃点注入 |
+| `wal_fault_test` | 8 个崩溃点注入（写路径 5 + 段滚动 3） |
 | `wal_analysis_test` | ARIES Analysis 的 8 个用例（含种子与已结束事务） |
 | `wal_buffer_pool_test` | 页缓存的 8 个用例（WAL-before-page / recLSN / sync / 驱逐） |
 | `wal_redo_test` | ARIES Redo/Undo 的 11 个用例（CLR 语义 / 幂等 / DPT 接入） |
@@ -2109,6 +2143,7 @@ data/wal/
 | **P0** | 中部 CRC 损坏被当作 torn write 静默截断 | 区分两类损坏，中部拒绝启动 | `test_corruption_rejected` |
 | **P0** | 段缺失时 `read_range` 静默跳过返回残缺结果 | 改为报错 | `test_missing_segment_errors` |
 | **P0** | `FAULT_POINT` 未插入任何写入路径 | 插入 5 个点；`option()` 声明 | `wal_fault_test` |
+| **P0** | `FAULT_POINT` 未覆盖段滚动路径 | 插入 3 个滚动边界注入点 | `test_crash_at_all_roll_points` |
 | **P0** | `writer_cv_` 谓词漏 `!retry_batch_.empty()` → 永久阻塞 | 谓词补全 | — |
 | **P1** | `read_range` 读到历史段损坏时静默 `break` 并返回 OK | 历史段任何校验失败都报错 | `test_read_path_reports_corruption` |
 | **P1** | `truncate` 目录残留已删段 → 下次 open 永久拒绝启动 | 改为保留「边界段」并让其成为新当前段 | `test_truncate_removes_segments_cleanly` |

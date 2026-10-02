@@ -399,6 +399,10 @@ Status SegmentManager::roll_to_locked(uint64_t seg_no) {
         new_file = true;
     }
 
+    // 崩溃点：新段文件已创建、段头还没写。此时磁盘上多出一个比段头还短的段
+    // —— 恢复必须把它当成「空的崩溃残留段」而不是损坏（见 scan_segment）。
+    FAULT_POINT("wal_roll_after_new_file_created");
+
     if (new_file) {
         // 关闭上一段时，把它固化进清单。顺序必须是
         // fsync(旧段) → 追加清单 → fsync(清单) → 创建新段。
@@ -421,6 +425,10 @@ Status SegmentManager::roll_to_locked(uint64_t seg_no) {
                 }
             }
         }
+
+        // 崩溃点：旧段的清单条目已追加，新段的段头还没写。
+        // 此时清单与目录**一致**（都在），但最新段是空的 —— 恢复必须能处理。
+        FAULT_POINT("wal_roll_after_manifest_append");
 
         // 目录中必须已有该段条目；若没有，只能是「当前段 +1」，
         // 此时追加新条目。段号出现缺口说明目录与磁盘不一致，必须拒绝。
@@ -445,6 +453,9 @@ Status SegmentManager::roll_to_locked(uint64_t seg_no) {
         if (::write(fd_, &hdr, sizeof(hdr)) != sizeof(hdr)) {
             return io_err("write segment header failed", current_path_);
         }
+        // 崩溃点：段头已写入但未 fsync。文件短于段头 ⇒ 恢复按空段处理；
+        // 段头完整 ⇒ 恢复正常识别。两种都必须能打开。
+        FAULT_POINT("wal_roll_after_header_before_fsync");
         if (io::fsync(fd_) != 0) {
             return io_err("fsync segment header failed", current_path_);
         }
