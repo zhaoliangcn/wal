@@ -46,6 +46,7 @@ add_library(wal
     src/checkpoint.cpp
     src/retention.cpp
     src/txn_registry.cpp
+    src/wal_shipper.cpp
     src/lock_manager.cpp
     src/fault_injector.cpp
 )
@@ -107,6 +108,11 @@ add_executable(wal_cvworker_probe tests/cvworker_probe.cpp)
 # WAL 保留策略（段回收 / 四维截断）
 add_executable(wal_retention_test tests/retention_test.cpp)
 target_link_libraries(wal_retention_test PRIVATE wal)
+
+# WAL shipper：复制消费者，水位决定保留策略能否回收
+add_executable(wal_shipper_test tests/shipper_test.cpp)
+target_link_libraries(wal_shipper_test PRIVATE wal)
+add_test(NAME shipper COMMAND wal_shipper_test ship_data)
 
 # 恢复路径确定性模糊测试。可用环境变量 WAL_FUZZ_SEED 重放失败用例
 add_executable(wal_fuzz_test tests/fuzz_test.cpp)
