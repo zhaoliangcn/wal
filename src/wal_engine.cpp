@@ -5,7 +5,18 @@
 #include <cstring>
 #include <thread>
 
+// 线程局部的「恢复写者」标记。只有持 RecoveryWriterScope 的那个线程能
+// 在恢复期间 append —— 用计数器或普通成员变量都不行，那会让其它线程
+// 一起被放行，守卫就白设了。
+namespace {
+thread_local int tls_recovery_writer = 0;
+}  // namespace
+
 namespace wal {
+
+void WalEngine::RecoveryWriterScope::enter() { ++tls_recovery_writer; }
+void WalEngine::RecoveryWriterScope::exit() { --tls_recovery_writer; }
+
 
 WalEngine::WalEngine(WalOptions opts)
     : opts_(std::move(opts)),
@@ -58,6 +69,15 @@ Result<Lsn> WalEngine::append(RecordType type, uint64_t txn_id, Lsn prev_lsn,
                               std::vector<std::byte> body) {
     if (!coordinator_) {
         return Result<Lsn>::Err("engine not open");
+    }
+    // 恢复期间拒绝写入。理由见 wal_engine.h 的 begin_recovery()：一个在
+    // 恢复快照里仍「活跃」的事务若此刻提交，恢复随后会把它 Undo 掉 ——
+    // 而客户端拿到的 commit() 返回值是 OK。静默丢已提交数据。
+    if (in_recovery() && tls_recovery_writer == 0) {
+        return Result<Lsn>::Err(
+            "engine is in recovery mode: append is rejected until recovery "
+            "finishes (otherwise recovery could undo a transaction that has "
+            "already reported commit success)");
     }
 
     // 1. 分配 LSN 并构造记录（CRC 在 Make 内计算）
@@ -114,6 +134,7 @@ Result<std::vector<WalRecord>> WalEngine::scan(Lsn start, Lsn end) const {
 
 Status WalEngine::truncate(Lsn lsn) {
     if (!coordinator_) return Status::Err("truncate: engine not open");
+    if (in_recovery()) return Status::Err("truncate: engine is in recovery mode");
 
     // **必须先停写线程，再截断。**
     //
@@ -148,9 +169,29 @@ Status WalEngine::truncate(Lsn lsn) {
 }
 
 Result<size_t> WalEngine::discard_before(Lsn lsn) {
+    // 回收会删掉恢复正在读的段 —— 与恢复并发会读到已被删除的段文件。
+    if (in_recovery()) {
+        return Result<size_t>::Err(
+            "discard_before: engine is in recovery mode");
+    }
     return segments_.discard_before(lsn);
 }
 
+Status WalEngine::begin_recovery() {
+    // CAS 而不是「置位再检查」：两个线程同时 begin 时，只有��个成功，
+    // 另一个拿到明确错误 —— 嵌套恢复会让两次 Undo 互相踩踏。
+    bool expected = false;
+    if (!recovering_.compare_exchange_strong(expected, true,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+        return Status::Err("engine is already in recovery mode");
+    }
+    return Status::Ok();
+}
+
+void WalEngine::end_recovery() noexcept {
+    recovering_.store(false, std::memory_order_release);
+}
 std::vector<wal::SegmentInfo> WalEngine::segment_list() const {
     return segments_.segment_list();
 }

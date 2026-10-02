@@ -377,6 +377,19 @@ std::string CheckpointManager::last_error() const {
 Result<RecoveryReport> recover(WalEngine& wal, BufferPool& pool) {
     RecoveryReport rep;
 
+    // 恢复期间拒绝一切写入 / 截断 / 回收。理由见 wal_engine.h 的
+    // begin_recovery()：本函数在下面按 `end = next_lsn()` 判定「崩溃瞬间
+    // 仍活跃的事务」，而那个判定在有并发写入时是**错的** —— 一个此刻提交的
+    // 事务会被本函数随后 Undo 掉，而它的 commit() 已经返回了 OK。
+    //
+    // 用 RAII 退出：中途任何 `return Err(...)` 都不会把引擎永久卡在恢复模式。
+    const Status mode = wal.begin_recovery();
+    if (!mode.ok()) return Result<RecoveryReport>::Err("recover: " + mode.error());
+    struct RecoveryModeGuard {
+        WalEngine& w;
+        ~RecoveryModeGuard() { w.end_recovery(); }
+    } mode_guard{wal};
+
     const Lsn end = wal.next_lsn();
     bool has_ckpt = false;
     const Result<CheckpointData> ck = find_last_checkpoint(wal, end, &has_ckpt);
@@ -475,6 +488,9 @@ Result<RecoveryReport> recover(WalEngine& wal, BufferPool& pool) {
     if (!rr.ok()) return Result<RecoveryReport>::Err("recover redo: " + rr.error());
     rep.redo = rr.value();
 
+        // Undo 要写 CLR 与 ABORT —— 恢复自身必须被放行，否则守卫会把恢复自己的
+    // 日志也挡掉。作用域是线程局部的，所以同一时刻别的线程依然被拒。
+    WalEngine::RecoveryWriterScope undo_writer{wal};
     const Result<UndoResult> ur = undo(wal, pool, merged);
     if (!ur.ok()) return Result<RecoveryReport>::Err("recover undo: " + ur.error());
     rep.undo = ur.value();

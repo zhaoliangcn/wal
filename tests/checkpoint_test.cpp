@@ -1407,6 +1407,198 @@ void test_two_engines_are_isolated(const std::string& base) {
     std::filesystem::remove_all(dir_b, ec);
 }
 
+// 删除测试目录。
+//
+// 注意：这里**不是**断言成败，而是有界重试后打印结果。原因是实测发现，本套件里
+// 许多用例（不只是这一个）都是在 `WalEngine`/`FileStore` 的作用域之外调用
+// `remove_all`，且用 `error_code` 把错误整个吞掉 —— 于是「根本没删干净」这件事
+// 在测试输出里完全看不见。而一旦反过来严格断言，Windows 的句柄释放时机会把这个
+// 用例变成间歇性失败，且病因在几百行之外。
+//
+// 所以这里折中：**有界重试 + 可见告警**。真的泄漏会一直打出来，正常的时序抖动
+// 不会误报成测试失败。
+static void remove_all_report(const std::string& dir, const char* label) {
+    std::string last;
+    for (int attempt = 1; attempt <= 20; ++attempt) {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        if (!ec) return;
+        last = ec.message();
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    std::printf("[cleanup] %s: 20 次重试后仍无法删除 (%s)\n", label, last.c_str());
+    std::fflush(stdout);
+}
+
+// C19: 恢复期间必须拒绝写入
+//
+// `recover()` 在 `end = next_lsn()` 处判定「崩溃瞬间仍活跃的事务」，据此沿它们的
+// 链做 Undo。若此刻允许并发写入：
+//
+//   恢复判定事务 T 仍活跃（它在检查点 ATT 里）
+//     → T 提交，COMMIT 拿到 LSN > end，commit() 返回 **OK**
+//     → 恢复随后 Undo T、写 CLR —— 把一个已经提交成功的事务改回去
+//
+// 客户端拿到的是「提交成功」，没有报错、没有告警，数据没了。
+//
+// 修法不是「请不要在恢复时写入」这种约定，而是**结构性**地拒绝：恢复期间
+// `append()` / `truncate()` / `discard_before()` 一律返回错误。
+//
+// 本用例不靠线程时序 —— 直接用 `begin_recovery()` 显式进入恢复模式，于是
+// 「提交被拒」这件事是确定的，不依赖运气。
+void test_recovery_rejects_concurrent_writes(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_recovery_guard";
+    const std::string page_file = wal_dir + "/pages.dat";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto* fs = new FileStore(page_file);
+        CHECK(fs->open().ok());
+        BufferPool pool(std::unique_ptr<PageStore>(fs), BufferPoolOptions{16});
+
+        // 一个已经提交的事务（保证页上有真实数据，也让恢复有检查点可用）
+        {
+            Transaction a(wal, pool, 1);
+            CHECK(a.begin().ok());
+            CHECK(a.update(1, 0, "orig", 4, "GOOD").ok());
+            CHECK(a.commit().ok());
+        }
+        CHECK(pool.flush_dirty(wal).ok());
+        CHECK(create_checkpoint(wal, pool).ok());
+
+        // 事务 2：begin + update，之后一直 running（崩溃现场的活跃事务）
+        const auto t2 = allocate_txn_id();
+        CHECK(t2.ok());
+        auto* leak = new Transaction(wal, pool, t2.value());
+        CHECK(leak->begin().ok());
+        CHECK(leak->update(2, 0, "keep", 4, "LOST").ok());
+        CHECK(pool.flush_dirty(wal).ok());
+
+        // ---- 进入恢复模式
+        CHECK(wal.begin_recovery().ok());
+        CHECK(wal.in_recovery());
+        CHECK_MSG(!wal.begin_recovery().ok(),
+                  "重复 begin_recovery 必须失败：嵌套恢复会让两次 Undo 互相踩踏");
+
+        // 恢复期间写入必须被拒
+        //
+        // 关键：**从另一个线程**尝试写入，且此时恢复线程**正处在放行作用域内**
+        // （模拟恢复正在写 CLR）。若放行标记不是线程局部的，而是普通计数器或
+        // 成员变量，那么别的线程也会被一起放行 —— 而那正是守卫存在的理由。
+        //
+        // 只有在「作用域已生效」时才能区分这两种实现，所以必须把 other 线程
+        // 放在作用域**里面**发起。
+        std::atomic<int> other_thread_accepted{0};
+        {
+            WalEngine::RecoveryWriterScope recovery_writer{wal};
+            std::thread other([&]() {
+                auto r = wal.append(RecordType::UPDATE, 98, kNullLsn,
+                                    std::vector<std::byte>(8, std::byte{0}));
+                if (r.ok()) ++other_thread_accepted;
+            });
+            other.join();
+        }
+        CHECK_MSG(other_thread_accepted.load() == 0,
+                  "别的线程在恢复期间居然能 append —— 放行范围过宽（放行必须是"
+                  "线程局部的，否则恢复写日志时会把所有线程一起放行）");
+
+        {
+            Transaction c(wal, pool, 99);
+            // begin 本身就该失败（它要 append BEGIN）
+            const Status b = c.begin();
+            CHECK_MSG(!b.ok(),
+                      ("恢复期间事务必须无法开始: " + b.error()).c_str());
+        }
+        {
+            auto direct = wal.append(RecordType::UPDATE, 99, kNullLsn,
+                                     std::vector<std::byte>(8, std::byte{0}));
+            CHECK_MSG(!direct.ok(), "恢复期间裸 append 必须被拒");
+            CHECK_MSG(!direct.ok() &&
+                          direct.error().find("recovery") != std::string::npos,
+                      "错误信息应说明是恢复模式拒绝了写入");
+        }
+        CHECK_MSG(!wal.truncate(1).ok(), "恢复期间 truncate 必须被拒");
+        CHECK_MSG(!wal.discard_before(wal.next_lsn()).ok(),
+                  "恢复期间 discard_before 必须被拒（它会删掉恢复正在读的段）");
+
+        // ---- 退出恢复模式后一切恢复正常
+        wal.end_recovery();
+        CHECK(!wal.in_recovery());
+        {
+            Transaction c(wal, pool, 100);
+            CHECK_MSG(c.begin().ok(), "退出恢复模式后必须能正常开始事务");
+            CHECK(c.update(3, 0, "void", 4, "LIVE").ok());
+            CHECK_MSG(c.commit().ok(), "退出恢复模式后必须能正常提交");
+        }
+
+        // ---- 真正的 recover() 自己会进出恢复模式
+        const Result<RecoveryReport> rep = recover(wal, pool);
+        CHECK_MSG(rep.ok(), rep.ok() ? "" : ("recover 失败: " + rep.error()).c_str());
+        CHECK_MSG(!wal.in_recovery(),
+                  "recover() 返回后必须已退出恢复模式（否则引擎被永久卡住）");
+        CHECK_MSG(wal.begin_recovery().ok(),
+                  "recover() 之后应能再次进入恢复模式（说明标志确实被释放了）");
+        wal.end_recovery();
+
+        // 事务 2 仍活跃且从未提交 ⇒ 必须被撤销；事务 1、3 的已提交数据必须保留
+        CHECK_MSG(read_page(pool, 1, 0, 4) == "GOOD", "已提交数据必须保留");
+        CHECK_MSG(read_page(pool, 2, 0, 4) == "keep",
+                  "崩溃时活跃的事务必须被撤销 —— 它从未成功提交过");
+        CHECK_MSG(read_page(pool, 3, 0, 4) == "LIVE", "恢复前提交的数据必须保留");
+
+        (void)leak;   // 故意泄漏，模拟崩溃现场
+    }
+    // 引擎与页文件都已析构后才能删目录。提前删会在 Windows 上因句柄仍被占用
+    // 而失败 —— 而且失败会被下面的 ec 静默吞掉，于是这个用例可能在「根本没
+    // 清理干净」的情况下照样报 ok，下一次运行才因目录锁而莫名其妙地失败。
+    remove_all_report(wal_dir, "ckpt_recovery_guard");
+
+    // ---- recover() **失败**时也必须退出恢复模式（RAII 的真正考验）
+    //
+    // 中途 return Err 的分支才是 RAII 存在的理由：只要有一条失败路径忘了
+    // end_recovery()，引擎就永久停在恢复模式 —— 之后**所有**写入都被拒，库再也
+    // 起不来，而症状（「写不进去」）与原因（一个恢复标志泄漏了）完全对不上号。
+    //
+    // 制造一次真实的 recover() 失败：事务只有 UPDATE 没有 BEGIN ⇒ 链断裂。
+    // 注意不能用手工 begin/end 摆拍那种 —— 那测的是 begin_recovery 的 CAS，
+    // 与 recover 的 RAII 无关。
+    const std::string broken_dir = base + "/ckpt_recovery_guard_broken";
+    std::filesystem::remove_all(broken_dir, ec);
+    {
+        WalEngine bw({broken_dir});
+        CHECK(bw.open().ok());
+        auto* bfs = new FileStore(broken_dir + "/pages.dat");
+        CHECK(bfs->open().ok());
+        BufferPool bpool(std::unique_ptr<PageStore>(bfs), BufferPoolOptions{16});
+
+        const auto phantom = allocate_txn_id();
+        CHECK(phantom.ok());
+        const DataChange pc = ch(7, 0, "orig", "PHANTOM");
+        const auto pu = bw.append(RecordType::UPDATE, phantom.value(), kNullLsn,
+                                  encode_data_change(pc));
+        CHECK(pu.ok());
+        CHECK(bw.flush(pu.value()).ok());
+        CHECK(apply_change(bpool, pc, pu.value(), false).ok());
+
+        const Result<RecoveryReport> bad = recover(bw, bpool);
+        CHECK_MSG(!bad.ok(), "链断裂的日志必须让 recover 拒绝，而不是猜状态硬恢复");
+
+        CHECK_MSG(!bw.in_recovery(),
+                  "recover() 失败后仍停在恢复模式 —— 引擎被永久卡死，之后所有写入"
+                  "都会被拒，而症状与原因完全对不上号");
+
+        // 光断言 in_recovery()==false 不够：标志与 append 的实际行为可能脱节。
+        // 必须真的写一次，才知道引擎还能用。
+        const auto after = bw.append(RecordType::NOP, 0, kNullLsn, {});
+        CHECK_MSG(after.ok(),
+                  ("失败恢复之后必须还能写入: " + after.error()).c_str());
+    }
+    remove_all_report(broken_dir, "ckpt_recovery_guard_broken");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1433,6 +1625,7 @@ int main(int argc, char** argv) {
         {"checkpoint_concurrent_with_transactions",
          test_checkpoint_concurrent_with_transactions},
         {"two_engines_are_isolated", test_two_engines_are_isolated},
+        {"recovery_rejects_concurrent_writes", test_recovery_rejects_concurrent_writes},
         {"recover_clears_txn_registry", test_recover_clears_txn_registry},
         {"checkpoint_with_committed_txn_not_undone",
          test_checkpoint_with_committed_txn_not_undone},

@@ -77,6 +77,46 @@ public:
     TxnRegistry& txn_registry() noexcept { return *registry_; }
     const TxnRegistry& txn_registry() const noexcept { return *registry_; }
 
+    // ---- 恢复模式 ------------------------------------------------------
+    //
+    // 恢复必须与写入**互斥**，否则会出现一类静默的数据损坏：
+    //
+    //   恢复在 T0 取 end = next_lsn()，据此判定「事务 T 在崩溃瞬间仍活跃」
+    //   （它出现在检查点 ATT 或 [start, end) 的增量里）
+    //   与此同时 T 提交，COMMIT 拿到 LSN > end
+    //   恢复随后沿 T 的链做 Undo、写 CLR —— **把一个已经提交成功的���务改回去**
+    //
+    // 而客户端拿到的 commit() 返回值是 OK。没有报错、没有告警，数据没了。
+    //
+    // 与其让调用方「自觉不要在恢复时写入」，不如把这条约束变成**结构性**的：
+    // 恢复期间 append / truncate / discard_before 直接返回错误。
+    //
+    // `recover(wal, pool)` 内部会自动进入/退出恢复模式；这里暴露出来是为了
+    // 让调用方（以及测试）能显式地、可预测地控制这个窗口。
+    Status begin_recovery();
+    void end_recovery() noexcept;
+    bool in_recovery() const noexcept {
+        return recovering_.load(std::memory_order_acquire);
+    }
+
+    // 恢复**自身**也要写日志（Undo 的 CLR 与 ABORT）。持此作用域期间，
+    // 当前线程的 append 被放行。
+    //
+    // 必须是**线程局部**而不是一个全局/计数器标志：若用计数器，另一线程在
+    // 作用域生效期间也会被放行，守卫就形同虚设 —— 那正是它要防的事。
+    class RecoveryWriterScope {
+    public:
+        explicit RecoveryWriterScope(WalEngine& w) : w_(w) { enter(); }
+        ~RecoveryWriterScope() { exit(); }
+        RecoveryWriterScope(const RecoveryWriterScope&) = delete;
+        RecoveryWriterScope& operator=(const RecoveryWriterScope&) = delete;
+
+    private:
+        WalEngine& w_;
+        static void enter();
+        static void exit();
+    };
+
 private:
     // 线程 → stripe 映射
     static size_t stripe_for_this_thread();
@@ -88,6 +128,7 @@ private:
     // 前置声明 + unique_ptr：避免 wal_engine.h → txn_registry.h →
     // analysis.h → wal_engine.h 的循环包含。
     std::unique_ptr<TxnRegistry> registry_;
+    std::atomic<bool> recovering_{false};
 };
 
 }  // namespace wal
