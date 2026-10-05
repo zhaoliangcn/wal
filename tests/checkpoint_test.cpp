@@ -49,8 +49,14 @@ int failures = 0;
 class FileStore : public PageStore {
 public:
     explicit FileStore(std::string p) : path(std::move(p)) {}
-    ~FileStore() override = default;
-
+    // 必须关 fd。原来是 `= default`，每个用例都泄漏一个 pages.dat 句柄：
+    // 进程存续期间该文件永远删不掉，而清理失败一直被 error_code 静默吞掉。
+    ~FileStore() override {
+        if (fd_ >= 0) {
+            io::close(fd_);
+            fd_ = -1;
+        }
+    }
     Status open() {
         fd_ = io::open_rw(path.c_str());
         return fd_ >= 0 ? Status::Ok() : Status::Err("open " + path);
@@ -1417,17 +1423,26 @@ void test_two_engines_are_isolated(const std::string& base) {
 //
 // 所以这里折中：**有界重试 + 可见告警**。真的泄漏会一直打出来，正常的时序抖动
 // 不会误报成测试失败。
-static void remove_all_report(const std::string& dir, const char* label) {
-    std::string last;
+// 删除测试目录，并**要求真的删掉了**。
+//
+// 这里曾经是 `remove_all(dir, ec)` 之后不检查 `ec`，把「根本没删干净」在输出里整个
+// 吞掉 —— 下一次运行才因目录锁或残留段莫名失败，病灶与病因隔了整整一个用例、还跨
+// 进程，排查成本极高。
+//
+// 把它改成可见之后，根因立刻就浮出来了：本文件上面这个 `FileStore` 的析构是
+// `= default`，**从不关闭 fd**。于是每个用例都泄漏一个 pages.dat 句柄，进程存续期间
+// 该文件永远删不掉 —— 而 WAL 段与 `.wal.lock` 都删得掉，所以看起来像是「WAL 目录
+// 有问题」，其实问题在页文件这一侧。
+//
+// 现在是有界重试 + 硬断言：fd 确实关掉了，就该第一次就删成功。
+static int remove_all_strict(const std::string& dir) {
     for (int attempt = 1; attempt <= 20; ++attempt) {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
-        if (!ec) return;
-        last = ec.message();
+        if (!ec) return attempt;
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
-    std::printf("[cleanup] %s: 20 次重试后仍无法删除 (%s)\n", label, last.c_str());
-    std::fflush(stdout);
+    return -1;
 }
 
 // C19: 恢复期间必须拒绝写入
@@ -1554,7 +1569,9 @@ void test_recovery_rejects_concurrent_writes(const std::string& base) {
     // 引擎与页文件都已析构后才能删目录。提前删会在 Windows 上因句柄仍被占用
     // 而失败 —— 而且失败会被下面的 ec 静默吞掉，于是这个用例可能在「根本没
     // 清理干净」的情况下照样报 ok，下一次运行才因目录锁而莫名其妙地失败。
-    remove_all_report(wal_dir, "ckpt_recovery_guard");
+    const int removed = remove_all_strict(wal_dir);
+    CHECK_MSG(removed > 0,
+              ("删除测试目录失败 —— PageStore 的 fd 是否泄漏？: " + wal_dir).c_str());
 
     // ---- recover() **失败**时也必须退出恢复模式（RAII 的真正考验）
     //
@@ -1596,7 +1613,9 @@ void test_recovery_rejects_concurrent_writes(const std::string& base) {
         CHECK_MSG(after.ok(),
                   ("失败恢复之后必须还能写入: " + after.error()).c_str());
     }
-    remove_all_report(broken_dir, "ckpt_recovery_guard_broken");
+    const int removed_broken = remove_all_strict(broken_dir);
+    CHECK_MSG(removed_broken > 0,
+              ("删除测试目录失败 —— PageStore 的 fd 是否泄漏？: " + broken_dir).c_str());
 }
 
 }  // namespace
