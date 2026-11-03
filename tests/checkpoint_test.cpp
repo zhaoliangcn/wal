@@ -44,6 +44,20 @@ int failures = 0;
             ++failures;                                          \
         }                                                        \
     } while (0)
+// 清测试目录，并且**要求真的删掉了**。
+//
+// 原来是 `remove_all(dir, ec)` 之后不看 `ec`，于是「根本没删干净」在输出里完全
+// 不可见。测试目录是在用例**开头**清的，所以一次静默失败意味着这次用例跑在一个
+// 带上一轮残留的目录上 —— 可能读到陈旧数据而假通过，也可能以一个莫名其妙的原因
+// 失败，而病因在上一轮进程里。
+//
+// 开头清理失败不是「时序抖动」，它是事实：此时目录里要么有残留，要么有句柄没释放。
+// 所以这里单次尝试 + 硬断言，不重试 —— 重试只会把事实变成偶发。
+static void clean_dir(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    CHECK_MSG(!ec, ("无法清理测试目录 " + dir + "：可能有上一轮残留或句柄未释放").c_str());
+}
 
 // 持久化 page store：跨重启测试需要真的读回
 class FileStore : public PageStore {
@@ -192,7 +206,7 @@ void test_encode_roundtrip(const std::string& base) {
 void test_collect_dpt_before_flush(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_dpt";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
 
@@ -224,7 +238,7 @@ void test_collect_dpt_before_flush(const std::string& base) {
 void test_checkpoint_end_durable_before_flush(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_wa";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
 
@@ -252,7 +266,7 @@ void test_recover_across_restart(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_restart";
     const std::string page_file = wal_dir + "/pages.dat";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     // ---- 第一次运行：事务 1 提交；手工造一个未提交事务（绕过 Transaction，
     // 因为它的析构会 abort，那样测的是正常回滚而非崩溃）
@@ -321,7 +335,7 @@ void test_true_crash_restart(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_crash";
     const std::string page_file = wal_dir + "/pages.dat";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     uint64_t crash_txn = 0;
 
@@ -420,7 +434,7 @@ void test_true_crash_restart(const std::string& base) {
 void test_no_checkpoint(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_none";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
 
@@ -440,7 +454,7 @@ void test_no_checkpoint(const std::string& base) {
 void test_corrupt_checkpoint_reports_error(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_corrupt";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
 
@@ -469,7 +483,7 @@ void test_corrupt_checkpoint_reports_error(const std::string& base) {
 void test_truncate_lsn(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_trunc";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
 
@@ -509,7 +523,7 @@ void test_empty_dpt_redo_starts_at_checkpoint(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_empty_dpt";
     const std::string page_file = wal_dir + "/pages.dat";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     const auto good = allocate_txn_id();
     CHECK(good.ok());
@@ -591,7 +605,7 @@ void test_empty_dpt_redo_starts_at_checkpoint(const std::string& base) {
 void test_async_checkpoint_non_blocking(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_async";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
@@ -665,7 +679,7 @@ void test_checkpoint_records_running_txn(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_running";
     const std::string page_file = wal_dir + "/pages.dat";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     const auto t1 = allocate_txn_id();
     CHECK(t1.ok());
@@ -758,7 +772,7 @@ void test_checkpoint_records_running_txn(const std::string& base) {
 void test_crash_before_begin(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_nobegin";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     const uint64_t phantom = 7777;
     {
@@ -805,7 +819,7 @@ void test_crash_before_begin(const std::string& base) {
 void test_checkpoint_then_more_work(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_incr";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     uint64_t late_txn = 0;
     Lsn ckpt_lsn = 0;
@@ -880,7 +894,7 @@ void test_checkpoint_with_committed_txn_not_undone(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_committing";
     const std::string page_file = wal_dir + "/pages.dat";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     const auto committed = allocate_txn_id();
     const auto crash_txn = allocate_txn_id();
@@ -983,7 +997,7 @@ void test_att_captured_after_checkpoint_begin(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_att_order";
     const std::string page_file = wal_dir + "/pages.dat";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     const auto t1 = allocate_txn_id();
     CHECK(t1.ok());
@@ -1047,7 +1061,7 @@ void test_checkpoint_concurrent_with_transactions(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_concurrent";
     const std::string page_file = wal_dir + "/pages.dat";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     constexpr int kWorkers = 4;
     constexpr int kIters = 25;
@@ -1216,7 +1230,7 @@ void test_recover_clears_txn_registry(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_recover_registry";
     const std::string page_file = wal_dir + "/pages.dat";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     const auto committed = allocate_txn_id();
     const auto crashed = allocate_txn_id();
@@ -1309,8 +1323,8 @@ void test_two_engines_are_isolated(const std::string& base) {
     const std::string dir_a = base + "/two_eng_a";
     const std::string dir_b = base + "/two_eng_b";
     std::error_code ec;
-    std::filesystem::remove_all(dir_a, ec);
-    std::filesystem::remove_all(dir_b, ec);
+    clean_dir(dir_a);
+    clean_dir(dir_b);
 
     const auto a_txn = allocate_txn_id();
     const auto b_txn = allocate_txn_id();
@@ -1438,7 +1452,7 @@ void test_two_engines_are_isolated(const std::string& base) {
 static int remove_all_strict(const std::string& dir) {
     for (int attempt = 1; attempt <= 20; ++attempt) {
         std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
+        clean_dir(dir);
         if (!ec) return attempt;
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
@@ -1465,7 +1479,7 @@ void test_recovery_rejects_concurrent_writes(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_recovery_guard";
     const std::string page_file = wal_dir + "/pages.dat";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
 
     {
         WalEngine wal({wal_dir});

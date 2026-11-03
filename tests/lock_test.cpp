@@ -42,6 +42,20 @@ int failures = 0;
             ++failures;                                          \
         }                                                        \
     } while (0)
+// 清测试目录，并且**要求真的删掉了**。
+//
+// 原来是 `remove_all(dir, ec)` 之后不看 `ec`，于是「根本没删干净」在输出里完全
+// 不可见。测试目录是在用例**开头**清的，所以一次静默失败意味着这次用例跑在一个
+// 带上一轮残留的目录上 —— 可能读到陈旧数据而假通过，也可能以一个莫名其妙的原因
+// 失败，而病因在上一轮进程里。
+//
+// 开头清理失败不是「时序抖动」，它是事实：此时目录里要么有残留，要么有句柄没释放。
+// 所以这里单次尝试 + 硬断言，不重试 —— 重试只会把事实变成偶发。
+static void clean_dir(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    CHECK_MSG(!ec, ("无法清理测试目录 " + dir + "：可能有上一轮残留或句柄未释放").c_str());
+}
 
 class MemStore : public PageStore {
 public:
@@ -203,7 +217,7 @@ void test_deadlock_scenario_broken(const std::string& base) {
 void test_concurrent_update_rejected_before_clobber(const std::string& base) {
     const std::string wal_dir = base + "/lock_abort";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
 
@@ -265,7 +279,7 @@ void test_concurrent_update_rejected_before_clobber(const std::string& base) {
 void test_lock_released_after_abort(const std::string& base) {
     const std::string wal_dir = base + "/lock_release";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
 
@@ -291,7 +305,7 @@ void test_lock_released_after_abort(const std::string& base) {
 void test_concurrent_conflict(const std::string& base) {
     const std::string wal_dir = base + "/lock_conc";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
 
@@ -346,7 +360,7 @@ void test_null_locks_is_documented(const std::string& base) {
     // 但那只是单线程用法。文档已说明并发下必须传。
     const std::string wal_dir = base + "/lock_null";
     std::error_code ec;
-    std::filesystem::remove_all(wal_dir, ec);
+    clean_dir(wal_dir);
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
     auto* store = new MemStore();

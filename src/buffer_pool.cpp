@@ -2,6 +2,7 @@
 #include "wal/buffer_pool.h"
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 
 #include "wal/wal_io.h"
@@ -88,14 +89,9 @@ bool BufferPool::evict_one_locked() {
     return false;
 }
 
-Result<Page*> BufferPool::fetch_page(PageId id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
+Result<Page*> BufferPool::acquire_locked(PageId id) {
     auto it = pages_.find(id);
-    if (it != pages_.end()) {
-        ++it->second->pin_count;
-        return Result<Page*>::Ok(it->second.get());
-    }
+    if (it != pages_.end()) return Result<Page*>::Ok(it->second.get());
 
     // 容量不足：反复驱逐干净的未 pin 页。
     // 只驱逐干净的——驱逐脏页等于丢数据；驱逐 pin 住的页等于破坏调用方
@@ -115,10 +111,28 @@ Result<Page*> BufferPool::fetch_page(PageId id) {
     const Status st = store_->read(id, page->data);
     if (!st.ok()) return Result<Page*>::Err(st.error());
 
-    page->pin_count = 1;
     Page* raw = page.get();
     pages_[id] = std::move(page);
     return Result<Page*>::Ok(raw);
+}
+
+Result<Page*> BufferPool::fetch_page(PageId id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Result<Page*> got = acquire_locked(id);
+    if (!got.ok()) return got;
+    ++got.value()->pin_count;
+    return got;
+}
+
+void BufferPool::mark_dirty_locked(Page& p, Lsn lsn) {
+    if (!p.dirty) {
+        // 干净 → 脏：此刻捕获 rec_LSN。必须是**第一次**变脏时的 LSN，
+        // 若等到刷盘前才捕获，DPT 会漏掉本页，恢复将跳过它。
+        if (p.rec_lsn == kNullLsn) p.rec_lsn = lsn;
+        p.dirty = true;
+    }
+    // page_lsn 取单调最大值：同一页可能被多条记录更新
+    if (lsn > p.page_lsn) p.page_lsn = lsn;
 }
 
 Status BufferPool::unpin_page(PageId id) {
@@ -147,17 +161,46 @@ Status BufferPool::mark_dirty(PageId id, Lsn lsn) {
     if (it == pages_.end()) {
         return Status::Err("mark_dirty: page not pinned: " + std::to_string(id));
     }
-    Page& p = *it->second;
-
-    if (!p.dirty) {
-        // 干净 → 脏：此刻捕获 rec_LSN。必须是**第一次**变脏时的 LSN，
-        // 若等到刷盘前才捕获，DPT 会漏掉本页，恢复将跳过它。
-        if (p.rec_lsn == kNullLsn) p.rec_lsn = lsn;
-        p.dirty = true;
-    }
-    // page_lsn 取单调最大值：同一页可能被多条记录更新
-    if (lsn > p.page_lsn) p.page_lsn = lsn;
+    mark_dirty_locked(*it->second, lsn);
     return Status::Ok();
+}
+
+Status BufferPool::apply_bytes(PageId id, uint32_t offset,
+                               const std::byte* img, size_t len, Lsn lsn) {
+    // 参数校验放在加锁之前：这些是调用方的用法错误，与池状态无关。
+    if (img == nullptr) {
+        return Status::Err("apply_bytes: null image for page " +
+                           std::to_string(id));
+    }
+    if (len == 0) {
+        return Status::Err("apply_bytes: empty image for page " +
+                           std::to_string(id));
+    }
+    if (static_cast<size_t>(offset) + len > kPageSize) {
+        return Status::Err("apply_bytes: offset " + std::to_string(offset) +
+                           " + len " + std::to_string(len) +
+                           " exceeds page size " + std::to_string(kPageSize) +
+                           " (page " + std::to_string(id) + ")");
+    }
+
+    // 取页 → 改内容 → 标脏，全在同一次临界区内完成。
+    // 这是撕裂页的根修复：memcpy 与 flush_dirty 的整页读现在互斥。
+    std::lock_guard<std::mutex> lock(mutex_);
+    Result<Page*> got = acquire_locked(id);
+    if (!got.ok()) return Status::Err(got.error());
+
+    Page& p = *got.value();
+    std::memcpy(p.data.data() + offset, img, len);
+    mark_dirty_locked(p, lsn);
+    return Status::Ok();
+}
+
+Result<Lsn> BufferPool::page_lsn(PageId id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = pages_.find(id);
+    // 不在缓存 == 尚未载入，其 page_lsn 必为 kNullLsn（page_lsn 不持久化）。
+    if (it == pages_.end()) return Result<Lsn>::Ok(kNullLsn);
+    return Result<Lsn>::Ok(it->second->page_lsn);
 }
 
 Result<FlushResult> BufferPool::flush_dirty(WalEngine& wal) {
@@ -221,6 +264,9 @@ Result<FlushResult> BufferPool::flush_dirty(WalEngine& wal) {
         if (must_retry) continue;
 
         // 阶段 2a：写页。此时所有待写页都满足 page_lsn <= durable。
+        // 复核与整页读在**同一次持锁期间**，而页内容的唯一变更入口
+        // apply_bytes 也持同一把锁——因此这里写出的字节必然是复核所对应的
+        // 那个完整状态，绝不可能是某次 memcpy 中途的撕裂页。
         for (PageId id : ids) {
             auto it = pages_.find(id);
             if (it == pages_.end()) continue;

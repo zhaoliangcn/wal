@@ -107,14 +107,13 @@ std::vector<std::byte> update_body(PageId page, size_t off,
     return encode_data_change(c);
 }
 
+// 页内容变更走 apply_bytes（池锁内 memcpy + 标脏），与生产代码同一条锁纪律。
 void set_text(BufferPool& pool, PageId id, size_t off, const std::string& s,
               Lsn lsn) {
-    Result<Page*> p = pool.fetch_page(id);
-    CHECK(p.ok());
-    if (!p.ok()) return;
-    std::memcpy(p.value()->data.data() + off, s.data(), s.size());
-    CHECK(pool.mark_dirty(id, lsn).ok());
-    CHECK(pool.unpin_page(id).ok());
+    const Status st = pool.apply_bytes(id, static_cast<uint32_t>(off),
+                                      reinterpret_cast<const std::byte*>(s.data()),
+                                      s.size(), lsn);
+    CHECK_MSG(st.ok(), ("set_text: " + st.error()).c_str());
 }
 
 std::string get_text(BufferPool& pool, PageId id, size_t off, size_t n) {

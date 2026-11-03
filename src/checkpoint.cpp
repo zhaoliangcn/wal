@@ -422,6 +422,12 @@ Result<RecoveryReport> recover(WalEngine& wal, BufferPool& pool) {
     // 事务（其 BEGIN 早于扫描起点）会被判成「BEGIN 不在区间内」→ broken_chains，
     // 于是**每次在有活跃事务时做的检查点都会让恢复失败**。
     const AnalysisResult an = analyze_seeded(wal, seed_att, start, end);
+    if (!an.scan_error.empty()) {
+        // 增量扫描失败：ATT 残缺（只有种子）。绝不能拿着它继续 Undo——
+        // 检查点之后才提交的事务会被一并回滚，已提交数据被静默改回去。
+        return Result<RecoveryReport>::Err("recover analysis scan: " +
+                                           an.scan_error);
+    }
     if (an.broken_chains != 0) {
         // 链断裂意味着日志不完整。此时继续恢复 = 在猜测状态：
         // 比如事务的 BEGIN 已被 truncate 清除，我们不知道该从哪条记录

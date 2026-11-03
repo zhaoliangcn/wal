@@ -41,10 +41,17 @@ std::vector<std::byte> body_of(const std::string& s) {
     return b;
 }
 
-void put_text(Page& p, size_t off, const std::string& s) {
-    std::memcpy(p.data.data() + off, s.data(), s.size());
+// 页内容变更只走 apply_bytes（池锁内完成 memcpy + 标脏）——与生产代码守同
+// 一条锁纪律，不再演示「fetch 后锁外改页」这种已被禁止的写法。
+void put_text(BufferPool& p, PageId id, uint32_t off, const std::string& s,
+              Lsn lsn) {
+    const Status st = p.apply_bytes(id, off,
+                                    reinterpret_cast<const std::byte*>(s.data()),
+                                    s.size(), lsn);
+    CHECK_MSG(st.ok(), ("apply_bytes 失败: " + st.error()).c_str());
 }
 
+// 单线程只读 helper：读页内容（锁纪律只禁止锁外**写**）。
 std::string get_text(const std::vector<std::byte>& d, size_t off,
                      size_t n) {
     return std::string(reinterpret_cast<const char*>(d.data()) + off, n);
@@ -119,8 +126,7 @@ void test_basic_with_wal(const std::string& base) {
 
     auto p = pool.fetch_page(42);
     CHECK(p.ok());
-    put_text(*p.value(), 0, "hello");
-    CHECK(pool.mark_dirty(42, rec.value()).ok());
+    put_text(pool, 42, 0, "hello", rec.value());
     CHECK(pool.dirty_count() == 1);
 
     const auto fr = pool.flush_dirty(wal);
@@ -162,9 +168,10 @@ void test_wal_before_page(const std::string& base) {
 
     auto p = pool.fetch_page(1);
     CHECK(p.ok());
-    put_text(*p.value(), 0, "dirty");
-    CHECK(pool.mark_dirty(1, update_lsn).ok());
-    CHECK_MSG(p.value()->page_lsn == update_lsn, "page_lsn 应为 UPDATE 的 LSN");
+    put_text(pool, 1, 0, "dirty", update_lsn);
+    const Result<Lsn> pl = pool.page_lsn(1);
+    CHECK_MSG(pl.ok() && pl.value() == update_lsn,
+              "page_lsn 应为 UPDATE 的 LSN");
 
     const auto fr = pool.flush_dirty(wal);
     CHECK_MSG(fr.ok(), "flush_dirty 应先刷 WAL 再写页");
@@ -215,8 +222,7 @@ void test_no_page_write_when_wal_cannot_sync(const std::string& base) {
 
     auto p = pool.fetch_page(1);
     CHECK(p.ok());
-    put_text(*p.value(), 0, "dirty");
-    CHECK(pool.mark_dirty(1, lsns[0]).ok());
+    put_text(pool, 1, 0, "dirty", lsns[0]);
 
     const auto fr = pool.flush_dirty(closed);
     CHECK_MSG(!fr.ok(), "WAL 无法持久化时 flush_dirty 必须失败");
@@ -366,8 +372,7 @@ void test_page_persistence(const std::string& base) {
         CHECK(r.ok());
         auto p = pool.fetch_page(5);
         CHECK(p.ok());
-        put_text(*p.value(), 0, "persisted-content");
-        CHECK(pool.mark_dirty(5, r.value()).ok());
+        put_text(pool, 5, 0, "persisted-content", r.value());
         const auto fr = pool.flush_dirty(wal);
         CHECK(fr.ok());
     }

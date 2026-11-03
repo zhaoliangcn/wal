@@ -456,6 +456,108 @@ void test_truncate_removes_segments_cleanly(const std::string& base) {
     }
 }
 
+// T13: 截断点落在**第一段**（boundary == 0）后，目录只剩当前段。
+// 回归缺陷：rewrite_manifest_locked 曾在 size() < 2 时提前返回，不清磁盘上
+// 的旧清单；截断删掉后续段后，残留清单仍列着它们，下次 open() 因
+// 「清单说有、文件却不在」拒绝启动——一次合法的 truncate 就把 WAL 永久锁死。
+// （原 test_truncate_removes_segments_cleanly 的截断点刻意选在第 2 段，
+// 恰好绕开了这条路径。）
+void test_truncate_to_first_segment_reopen(const std::string& base) {
+    const std::string dir = base + "/truncfirst";
+    std::filesystem::remove_all(dir);
+    WalOptions opt;
+    opt.dir = dir;
+    opt.segment_capacity = 4096;
+
+    std::vector<Lsn> lsns;
+    Lsn last = 0;
+    {
+        WalEngine e(opt);
+        CHECK(e.open().ok());
+        for (int i = 0; i < 120; ++i) {
+            auto r = e.append(RecordType::UPDATE, 1, last,
+                              make_body("tf-" + std::to_string(i) + std::string(150, 'a')));
+            CHECK(r.ok());
+            last = r.value();
+            lsns.push_back(last);
+        }
+        CHECK(e.flush(last).ok());
+        CHECK_MSG(e.segment_list().size() >= 4, "应滚动出至少 4 段");
+    }
+
+    // 截断点落在首段（第 5 条记录）——截断后目录只剩 1 个段
+    {
+        WalEngine e(opt);
+        CHECK(e.open().ok());
+        const Status st = e.truncate(lsns[4]);
+        CHECK_MSG(st.ok(), ("truncate 应成功: " + st.error()).c_str());
+        CHECK_MSG(e.segment_list().size() == 1, "截断后应只剩首段");
+        const auto all = e.scan(1, kMaxLsn);
+        CHECK(all.ok());
+        for (const auto& rec : all.value()) {
+            CHECK_MSG(rec.header.lsn < lsns[4], "截断点之后的记录不应存活");
+        }
+        // 继续追加也要正常
+        auto r = e.append(RecordType::UPDATE, 1, kNullLsn, make_body("post"));
+        CHECK(r.ok());
+        CHECK(e.flush(r.value()).ok());
+    }
+
+    // 关键：重新打开必须成功（残留清单不得让 open 拒绝启动）
+    {
+        WalEngine e(opt);
+        const Status st = e.open();
+        CHECK_MSG(st.ok(),
+                  ("truncate 到首段后重新打开必须成功: " + st.error()).c_str());
+        CHECK(e.segment_list().size() == 1);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+// T14: 回收后目录只剩当前段。与上一条同根因：rewrite_manifest_locked 曾在
+// size() < 2 时提前返回，留下列着已删头部段的旧清单，重开被拒。
+// （test_reopen_after_reclaim 在 retention_test 里用 min_segments=2，
+// 同样恰好绕开了这条路径。）
+void test_reclaim_to_current_reopen(const std::string& base) {
+    const std::string dir = base + "/reclcur";
+    std::filesystem::remove_all(dir);
+    WalOptions opt;
+    opt.dir = dir;
+    opt.segment_capacity = 4096;
+
+    {
+        WalEngine e(opt);
+        CHECK(e.open().ok());
+        Lsn last = 0;
+        for (int i = 0; i < 120; ++i) {
+            auto r = e.append(RecordType::UPDATE, 1, last,
+                              make_body("rc-" + std::to_string(i) + std::string(150, 'a')));
+            CHECK(r.ok());
+            last = r.value();
+        }
+        CHECK(e.flush(last).ok());
+        const auto segs = e.segment_list();
+        CHECK_MSG(segs.size() >= 4, "应滚动出至少 4 段");
+        // 丢弃头部所有段，只留当前段
+        const Result<size_t> n = e.discard_before(segs.back().first_lsn);
+        CHECK_MSG(n.ok(), ("discard_before 应成功: " + n.error()).c_str());
+        CHECK_MSG(e.segment_list().size() == 1, "回收后应只剩当前段");
+        auto r = e.append(RecordType::UPDATE, 1, kNullLsn, make_body("post"));
+        CHECK(r.ok());
+        CHECK(e.flush(r.value()).ok());
+    }
+
+    // 重新打开必须成功
+    {
+        WalEngine e(opt);
+        const Status st = e.open();
+        CHECK_MSG(st.ok(),
+                  ("回收后只剩当前段时重新打开必须成功: " + st.error()).c_str());
+        CHECK(e.segment_list().size() == 1);
+    }
+    std::filesystem::remove_all(dir);
+}
+
 // T12: open()（不经 recover()）后追加记录不得挂起
 //
 // 回归缺陷：open() 曾不重置 LSN 分配器，分配器仍从 1 开始，而写线程的
@@ -529,7 +631,7 @@ void test_read_path_reports_corruption(const std::string& base) {
         CHECK(e.open().ok());
         for (int i = 0; i < 400; ++i) {
             auto r = e.append(RecordType::UPDATE, 1, last,
-                              make_body("rc-" + std::to_string(i)));
+                              make_body("rc-" + std::to_string(i) + std::string(150, 'a')));
             CHECK(r.ok());
             last = r.value();
         }
@@ -1252,6 +1354,9 @@ int main() {
     run("dir_lock_rejects_second_open", test_dir_lock_rejects_second_open);
     run("truncate_removes_segments_cleanly",
         test_truncate_removes_segments_cleanly);
+    run("truncate_to_first_segment_reopen",
+        test_truncate_to_first_segment_reopen);
+    run("reclaim_to_current_reopen", test_reclaim_to_current_reopen);
     run("read_path_reports_corruption",
         test_read_path_reports_corruption);
     run("durable_lsn_has_no_gaps", test_durable_lsn_has_no_gaps);

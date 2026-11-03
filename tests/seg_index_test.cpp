@@ -38,6 +38,20 @@ int failures = 0;
             ++failures;                                          \
         }                                                        \
     } while (0)
+// 清测试目录，并且**要求真的删掉了**。
+//
+// 原来是 `remove_all(dir, ec)` 之后不看 `ec`，于是「根本没删干净」在输出里完全
+// 不可见。测试目录是在用例**开头**清的，所以一次静默失败意味着这次用例跑在一个
+// 带上一轮残留的目录上 —— 可能读到陈旧数据而假通过，也可能以一个莫名其妙的原因
+// 失败，而病因在上一轮进程里。
+//
+// 开头清理失败不是「时序抖动」，它是事实：此时目录里要么有残留，要么有句柄没释放。
+// 所以这里单次尝试 + 硬断言，不重试 —— 重试只会把事实变成偶发。
+static void clean_dir(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    CHECK_MSG(!ec, ("无法清理测试目录 " + dir + "：可能有上一轮残留或句柄未释放").c_str());
+}
 
 std::vector<std::byte> sbytes(const std::string& s) {
     std::vector<std::byte> b(s.size());
@@ -49,7 +63,7 @@ std::vector<std::byte> sbytes(const std::string& s) {
 void test_sidecar_roundtrip(const std::string& base) {
     const std::string dir = base + "/si_rt";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    clean_dir(dir);
     std::filesystem::create_directories(dir, ec);
 
     const std::string path = dir + "/" + seg_index_filename(7);
@@ -94,7 +108,7 @@ void test_seek(const std::string& base) {
 void test_corrupt_sidecar_rejected(const std::string& base) {
     const std::string dir = base + "/si_corrupt";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    clean_dir(dir);
     std::filesystem::create_directories(dir, ec);
 
     SegIndexEntries e;
@@ -166,7 +180,7 @@ void test_corrupt_sidecar_rejected(const std::string& base) {
 void test_sidecar_survives_restart(const std::string& base) {
     const std::string dir = base + "/si_restart";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    clean_dir(dir);
 
     // 段容量必须远大于 kSegIndexStride(256) 条记录，否则每段只有 1 条索引项，
     // 索引等于没有——测试就测不出它是否被用上了。
@@ -248,7 +262,7 @@ void test_sidecar_survives_restart(const std::string& base) {
 void test_corrupt_sidecar_does_not_break_reads(const std::string& base) {
     const std::string dir = base + "/si_fallback";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    clean_dir(dir);
 
     WalOptions o;
     o.dir = dir;

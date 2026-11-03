@@ -13,6 +13,7 @@
 //
 // ATT 是纯日志推导的，可以独立落地：它只需要知道每条记录的事务号与类型。
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -56,6 +57,10 @@ struct AnalysisResult {
     uint64_t n_other{0};
     // 出现 prev_lsn 链断裂的事务数（非零说明日志不完整，必须报错）
     uint64_t broken_chains{0};
+    // scan 失败时的错误信息（空 = 扫描成功）。**必须显式检查**：
+    // scan 失败时返回的 ATT 只有种子、缺增量，若调用方不检查这个字段，
+    // 恢复会拿着残缺的 ATT 继续 Undo——把检查点之后才提交的事务也回滚掉。
+    std::string scan_error;
 };
 
 // 从 [start_lsn, end) 重建 ATT。

@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -16,7 +17,6 @@
 #include <vector>
 
 #include "wal/buffer_pool.h"
-#include "wal/lock_manager.h"
 #include "wal/transaction.h"
 #include "wal/wal_engine.h"
 
@@ -27,8 +27,16 @@ namespace {
 int failures = 0;
 
 // 只在 write 时改内存视图：模拟「已交给内核但未 sync」。
+//
+// write() 是撕裂页的**唯一暴露点**：flush_dirty 在池锁内整页读 p.data 再调
+// 它，所以传进来的 data 就是「将要落盘的那份快照」。在这里逐槽位校验，等于
+// 直接断言修复目标 1（被写盘的页内容永远是某次 memcpy 完成后的完整状态）。
+// 校验本身只在池锁内多算几十字节，不影响被检测的竞态。
 class MemStore : public PageStore {
 public:
+    static constexpr int kSlots = 4;        // 4 个写线程，各自 16 字节槽位
+    static constexpr int kSlotSize = 16;
+
     Status read(PageId id, std::vector<std::byte>& out) override {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = pages.find(id);
@@ -38,6 +46,8 @@ public:
     }
     Status write(PageId id, const std::vector<std::byte>& data) override {
         std::lock_guard<std::mutex> lk(mu_);
+        ++writes;
+        if (id == kStressPage) validate(data);
         pending[id] = data;
         return Status::Ok();
     }
@@ -48,10 +58,93 @@ public:
         return Status::Ok();
     }
 
-private:
-    std::mutex mu_;
+    // 已 sync 的持久化视图
+    std::vector<std::byte> persisted(PageId id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = pages.find(id);
+        if (it == pages.end()) return std::vector<std::byte>(kPageSize, std::byte{0});
+        return it->second;
+    }
+
+    std::vector<std::byte> slot_image(int w, uint64_t seq) const {
+        std::vector<std::byte> out(kSlotSize);
+        make_slot(out.data(), w, seq);
+        return out;
+    }
+
+    // 槽位编码：tag(1) + seq(8, 小端) + 由 seq 逐字节派生的填充(7)。
+    // 「半新半旧」的撕裂要么让 tag/seq 自相矛盾，要么让填充与 seq 对不上。
+    static void make_slot(std::byte* out, int w, uint64_t seq) {
+        out[0] = static_cast<std::byte>(0x5A + w);
+        for (int i = 0; i < 8; ++i) {
+            out[1 + i] = static_cast<std::byte>((seq >> (8 * i)) & 0xFF);
+        }
+        for (int i = 0; i < 7; ++i) {
+            out[9 + i] = static_cast<std::byte>(0xC0 ^ ((seq >> (8 * (i % 8))) & 0xFF));
+        }
+    }
+    // 解码并自校验；ok=false 表示这份内容不是任何一次完整写入的状态。
+    static bool check_slot(const std::byte* in, int w, uint64_t* seq) {
+        if (in[0] != static_cast<std::byte>(0x5A + w)) return false;
+        uint64_t s = 0;
+        for (int i = 0; i < 8; ++i) {
+            s |= static_cast<uint64_t>(in[1 + i]) << (8 * i);
+        }
+        for (int i = 0; i < 7; ++i) {
+            if (in[9 + i] !=
+                static_cast<std::byte>(0xC0 ^ ((s >> (8 * (i % 8))) & 0xFF))) {
+                return false;
+            }
+        }
+        *seq = s;
+        return true;
+    }
+
+    bool is_all_zero(const std::byte* in) const {
+        for (int i = 0; i < kSlotSize; ++i) {
+            if (in[i] != std::byte{0}) return false;
+        }
+        return true;
+    }
+
+    // 写盘快照逐槽位校验（须在持锁下调用，write() 内部已持锁）。
+    void validate(const std::vector<std::byte>& page) {
+        if (page.size() < kPageSize) { ++short_pages; return; }
+        for (int w = 0; w < kSlots; ++w) {
+            const std::byte* in = page.data() + static_cast<size_t>(w) * kSlotSize;
+            if (is_all_zero(in)) continue;      // 该线程尚未写入
+            uint64_t s = 0;
+            if (!check_slot(in, w, &s)) {
+                ++torn;
+                if (first_torn.empty()) {
+                    first_torn = "slot " + std::to_string(w) + " 不是完整状态";
+                }
+                continue;
+            }
+            if (s < last_seq[w]) {
+                ++rewound;
+                if (first_torn.empty()) {
+                    first_torn = "slot " + std::to_string(w) + " seq 倒退：" +
+                                 std::to_string(last_seq[w]) + " -> " + std::to_string(s);
+                }
+            }
+            last_seq[w] = (s > last_seq[w]) ? s : last_seq[w];
+            max_seen[w] = last_seq[w];
+        }
+    }
+
+    static constexpr PageId kStressPage = 1;
+
+    mutable std::mutex mu_;
     std::map<PageId, std::vector<std::byte>> pages;
     std::map<PageId, std::vector<std::byte>> pending;
+    int writes = 0;
+    int short_pages = 0;
+    int torn = 0;        // 撕裂内容（不是任何完整状态）
+    int rewound = 0;     // seq 倒退（写盘顺序错乱）
+    uint64_t last_seq[kSlots] = {0, 0, 0, 0};
+    uint64_t max_seen[kSlots] = {0, 0, 0, 0};
+    std::string first_torn;
 };
 #define CHECK(cond)                                              \
     do {                                                         \
@@ -70,6 +163,20 @@ private:
             ++failures;                                          \
         }                                                        \
     } while (0)
+// 清测试目录，并且**要求真的删掉了**。
+//
+// 原来是 `remove_all(dir, ec)` 之后不看 `ec`，于是「根本没删干净」在输出里完全
+// 不可见。测试目录是在用例**开头**清的，所以一次静默失败意味着这次用例跑在一个
+// 带上一轮残留的目录上 —— 可能读到陈旧数据而假通过，也可能以一个莫名其妙的原因
+// 失败，而病因在上一轮进程里。
+//
+// 开头清理失败不是「时序抖动」，它是事实：此时目录里要么有残留，要么有句柄没释放。
+// 所以这里单次尝试 + 硬断言，不重试 —— 重试只会把事实变成偶发。
+static void clean_dir(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    CHECK_MSG(!ec, ("无法清理测试目录 " + dir + "：可能有上一轮残留或句柄未释放").c_str());
+}
 
 std::vector<std::byte> sbytes(const std::string& s) {
     std::vector<std::byte> b(s.size());
@@ -81,7 +188,7 @@ std::vector<std::byte> sbytes(const std::string& s) {
 void test_bg_append_only(const std::string& base) {
     const std::string dir = base + "/bg_append";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    clean_dir(dir);
     {
         WalEngine wal({dir});
         CHECK(wal.open().ok());
@@ -110,7 +217,7 @@ void test_bg_append_only(const std::string& base) {
 void test_bg_append_and_flush(const std::string& base) {
     const std::string dir = base + "/bg_append_flush";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    clean_dir(dir);
     {
         WalEngine wal({dir});
         CHECK(wal.open().ok());
@@ -139,7 +246,7 @@ void test_bg_append_and_flush(const std::string& base) {
 void test_bg_repeated(const std::string& base) {
     const std::string dir = base + "/bg_repeat";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    clean_dir(dir);
     {
         WalEngine wal({dir});
         CHECK(wal.open().ok());
@@ -167,7 +274,7 @@ void test_bg_repeated(const std::string& base) {
 void test_bg_concurrent(const std::string& base) {
     const std::string dir = base + "/bg_concurrent";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    clean_dir(dir);
     {
         WalEngine wal({dir});
         CHECK(wal.open().ok());
@@ -194,54 +301,171 @@ void test_bg_concurrent(const std::string& base) {
     std::fprintf(stderr, "[bg_concurrent] survived destruction\n");
 }
 
-// E: 后台线程刷脏页，主线程同时更新页 —— BufferPool 的并发访问
+// 负对照：先证明「撕裂页校验器」本身不是摆设。
 //
-// 这是异步检查点真正需要的重叠：检查点线程调 flush_dirty，业务线程调
-// update。BufferPool 自己的结构有锁，但 fetch_page 返回的是**裸 Page***，
-// 调用方在锁外改页内容 —— 这条路径从未被并发测试过。
+// 压测全绿有两种可能：修复生效了，或者校验器根本抓不到东西。这一用例用
+// 手工构造的页内容把后者排除掉——完整的槽位必须放过，半新半旧的必须判负，
+// seq 倒退必须判负。
+void test_torn_detector_selfcheck(const std::string& /*base*/) {
+    // 一份「四个槽位都处于完整状态」的页
+    std::vector<std::byte> page(kPageSize, std::byte{0});
+    {
+        MemStore probe;
+        for (int w = 0; w < MemStore::kSlots; ++w) {
+            const std::vector<std::byte> img = probe.slot_image(w, w + 1);
+            std::memcpy(page.data() + static_cast<size_t>(w) * MemStore::kSlotSize,
+                        img.data(), MemStore::kSlotSize);
+        }
+        probe.validate(page);
+        CHECK_MSG(probe.torn == 0 && probe.rewound == 0,
+                  "完整状态不得被误判为撕裂");
+    }
+
+    // 半新半旧：seq 来自一次写入，填充来自另一次
+    {
+        MemStore probe;
+        std::vector<std::byte> torn = page;
+        const std::vector<std::byte> lo = probe.slot_image(0, 0x000000000000FFFF);
+        const std::vector<std::byte> hi = probe.slot_image(0, 0x0000000100000000);
+        std::memcpy(torn.data(), lo.data(), 9);         // tag + seq
+        std::memcpy(torn.data() + 9, hi.data() + 9, 7); // 另一次写入的填充
+        probe.validate(torn);
+        CHECK_MSG(probe.torn == 1, "半新半旧的槽位必须被判为撕裂");
+    }
+
+    // seq 倒退：写盘顺序错乱
+    {
+        MemStore probe;
+        std::vector<std::byte> advanced = page;
+        const std::vector<std::byte> s5 = probe.slot_image(0, 5);
+        std::memcpy(advanced.data(), s5.data(), MemStore::kSlotSize);
+        probe.validate(advanced);        // slot0: seq=5
+        probe.validate(page);            // slot0: seq=1 → 倒退
+        CHECK_MSG(probe.torn == 0, "两份完整内容不该被判撕裂");
+        CHECK_MSG(probe.rewound == 1, "seq 倒退必须被抓到");
+    }
+}
+
+// E: 后台线程刷脏页，4 个业务线程并发更新**同一页**的不同槽位
+//
+// 这是异步检查点真正需要的重叠：检查点线程调 flush_dirty，业务线程改页内容。
+// 修复前 BufferPool 的锁只保护自己的元数据，`fetch_page` 返回裸 `Page*`，
+// 业务线程在**锁外** memcpy —— 与 flush_dirty 锁内的整页读并发，撕裂页落盘。
+//
+// 校验点选在 MemStore::write：它就是「将要落盘的那份快照」。每个线程有自己的
+// 16 字节槽位（tag + 单调 seq + 由 seq 逐字节派生的填充），任何半新半旧的页
+// 都过不了 check_slot；seq 倒退则捕捉写盘顺序错乱。结束再断言落盘页的 seq
+// 等于各线程最后一次成功应用的写入（无丢失）。
+//
+// 时序上能否撞上 memcpy 中途的抢占是运气，但数据竞争本身不依赖时序：
+// TSAN 下这个用例**必然**报 race（plan 步骤 5），内容校验是压测兜底。
 void test_bg_flush_vs_update(const std::string& base) {
     const std::string dir = base + "/bg_flush_update";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    clean_dir(dir);
     {
         WalEngine wal({dir});
         CHECK(wal.open().ok());
         auto store = std::unique_ptr<MemStore>(new MemStore());
+        MemStore* raw = store.get();
         BufferPool pool(std::move(store), BufferPoolOptions{16});
-        LockManager lm;
 
         std::atomic<bool> stop{false};
         std::atomic<int> flushes{0};
+        std::atomic<int> flush_giveup{0};
         std::thread bg([&] {
-            int n = 0;
             while (!stop.load(std::memory_order_relaxed)) {
                 const Result<FlushResult> fr = pool.flush_dirty(wal);
-                if (fr.ok()) ++flushes;
-                ++n;
+                if (fr.ok()) ++flushes; else ++flush_giveup;
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
         });
 
-        int committed = 0;
-        for (int i = 0; i < 200; ++i) {
-            auto tid = allocate_txn_id();
-            Transaction t(wal, pool, tid.value(), lm);
-            if (!t.begin().ok()) break;
-            const PageId page = static_cast<PageId>(1 + (i % 4));
-            const uint32_t off = static_cast<uint32_t>((i % 4) * 8);
-            const std::string nv = "V" + std::to_string(i % 10) + "____";
-            if (t.update(page, off, "........", 8, nv.c_str()).ok()) {
-                if (t.commit().ok()) ++committed;
-            }
+        // 4 个写线程 × 各自 16 字节槽位，全压在同一页上。
+        // 刻意**不挂 LockManager**：行锁会把并发抹平，而这里要压的是
+        // 「页内容变更 vs 整页写盘」这一层，与锁管理器无关。
+        constexpr int kWriters = MemStore::kSlots;
+        constexpr int kBatches = 8;
+        constexpr int kBatch = 250;
+        std::atomic<int> updates_ok{0};
+        std::atomic<int> updates_err{0};
+        std::atomic<int> commit_err{0};
+        std::vector<uint64_t> final_seq(kWriters, 0);   // 各线程只碰自己的下标
+
+        std::vector<std::thread> writers;
+        for (int w = 0; w < kWriters; ++w) {
+            writers.emplace_back([&, w] {
+                std::vector<std::byte> img = raw->slot_image(w, 0);
+                for (int b = 0; b < kBatches; ++b) {
+                    auto tid = allocate_txn_id();
+                    if (!tid.ok()) { ++updates_err; break; }
+                    Transaction t(wal, pool, tid.value());
+                    if (!t.begin().ok()) { ++updates_err; break; }
+                    for (int k = 0; k < kBatch; ++k) {
+                        const uint64_t seq =
+                            static_cast<uint64_t>(b) * kBatch + k + 1;
+                        const std::vector<std::byte> next =
+                            raw->slot_image(w, seq);
+                        const Status st = t.update(
+                            MemStore::kStressPage,
+                            static_cast<uint32_t>(w * MemStore::kSlotSize),
+                            img.data(), MemStore::kSlotSize, next.data());
+                        if (st.ok()) {
+                            img = next;
+                            final_seq[w] = seq;
+                            ++updates_ok;
+                        } else {
+                            ++updates_err;
+                        }
+                        // 让出一点空隙：否则 page_lsn 被持续推高，
+                        // flush_dirty 的两阶段复核永远重试到上限，
+                        // 本用例就一张页也校验不到。
+                        std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    }
+                    if (!t.commit().ok()) ++commit_err;
+                }
+            });
         }
+        for (std::thread& t : writers) t.join();
         stop.store(true, std::memory_order_relaxed);
         bg.join();
 
+        // 收尾把最后的脏页刷干净，之后持久化视图即最终状态
+        const Result<FlushResult> fr = pool.flush_dirty(wal);
+        CHECK_MSG(fr.ok(), ("收尾 flush_dirty 应成功: " + fr.error()).c_str());
+
         std::fprintf(stderr,
-                     "[bg_flush_vs_update] committed=%d flushes=%d\n",
-                     committed, flushes.load());
-        CHECK_MSG(committed > 0, "应有一些事务成功提交");
+                     "[bg_flush_vs_update] updates_ok=%d updates_err=%d "
+                     "commit_err=%d flushes=%d giveup=%d writes=%d "
+                     "torn=%d rewound=%d\n",
+                     updates_ok.load(), updates_err.load(), commit_err.load(),
+                     flushes.load(), flush_giveup.load(), raw->writes,
+                     raw->torn, raw->rewound);
+
+        CHECK_MSG(updates_ok.load() > 0, "应有更新成功");
+        CHECK_MSG(commit_err.load() == 0, "提交不得失败（失败会触发 Undo，破坏终态断言）");
         CHECK_MSG(flushes.load() > 0, "后台线程应至少成功刷盘一次");
+        CHECK_MSG(raw->writes > 0,
+                  "必须有页被写盘，否则本用例什么都没校验到");
+        CHECK_MSG(raw->short_pages == 0, "写盘快照必须是整页");
+        CHECK_MSG(raw->torn == 0,
+                  raw->first_torn.empty()
+                      ? std::string("写盘的页内容不得撕裂").c_str()
+                      : ("写盘的页内容撕裂：" + raw->first_torn).c_str());
+        CHECK_MSG(raw->rewound == 0, "同一槽位的 seq 在写盘顺序上不得倒退");
+
+        const std::vector<std::byte> disk = raw->persisted(MemStore::kStressPage);
+        for (int w = 0; w < kWriters; ++w) {
+            uint64_t s = 0;
+            const bool ok = MemStore::check_slot(
+                disk.data() + static_cast<size_t>(w) * MemStore::kSlotSize, w,
+                &s);
+            CHECK_MSG(ok, ("落盘页槽位 " + std::to_string(w) + " 内容非法").c_str());
+            CHECK_MSG(s == final_seq[w],
+                      ("槽位 " + std::to_string(w) + " 落盘 seq=" +
+                       std::to_string(s) + " 期望=" + std::to_string(final_seq[w]) +
+                       "（写丢失或写盘顺序错乱）").c_str());
+        }
     }
     std::fprintf(stderr, "[bg_flush_vs_update] survived destruction\n");
 }
@@ -366,6 +590,7 @@ const Case cases[] = {
         {"bg_append_and_flush", test_bg_append_and_flush},
         {"bg_repeated", test_bg_repeated},
         {"bg_concurrent", test_bg_concurrent},
+        {"torn_detector_selfcheck", test_torn_detector_selfcheck},
         {"bg_flush_vs_update", test_bg_flush_vs_update},
     };
 

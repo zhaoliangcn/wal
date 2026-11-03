@@ -32,6 +32,15 @@ Status FlushCoordinator::start() {
     durable_lsn_.store(on_disk, std::memory_order_release);
     // 下一条待写入记录的 LSN。kNullLsn 表示空文件，此时从 1 开始。
     next_expected_lsn_ = (on_disk == kNullLsn) ? 1 : on_disk + 1;
+    // 写线程异常停止后，ring 里可能残留「已 push、未 drain」的条目。它们的
+    // LSN 高于 file_end_lsn，而重启后分配器从 file_end_lsn + 1 重新发号——
+    // 两边必然撞号，且 std::sort 不稳定意味着哪条被写盘不确定。这些条目
+    // 从未持久化（durable 水位没到它们），诚实做法是丢弃并让对应 flush()
+    // 报错（见 wait_durable 的停机语义）。只清 pending_ 不清 ring 是不够的。
+    {
+        std::vector<PendingEntry> discard;
+        drain_all(discard);
+    }
     error_lsn_.store(kMaxLsn, std::memory_order_release);
     error_msg_.clear();
     has_pending_ = false;
@@ -72,6 +81,16 @@ Status FlushCoordinator::wait_durable(Lsn target) {
     });
     if (error_lsn_.load(std::memory_order_acquire) != kMaxLsn) {
         return Status::Err(error_msg_);
+    }
+    // 谓词里的 !running_ 只是为了让等待者**醒来**，不是让它**成功**。
+    // 写线程干净停机（无错误，如 stop_and_join）时目标可能从未持久化，
+    // 此时必须报错——返回 Ok 等于对从未落盘的数据承诺了持久化。
+    const Lsn durable = durable_lsn_.load(std::memory_order_acquire);
+    if (durable < target) {
+        return Status::Err("writer stopped before lsn " +
+                           std::to_string(target) +
+                           " became durable (durable_lsn=" +
+                           std::to_string(durable) + ")");
     }
     return Status::Ok();
 }
@@ -171,18 +190,36 @@ void FlushCoordinator::writer_loop_body() {
         if (run == 0) {
             // 空洞尚未被填平。等待期间不能持有 mutex_（否则生产者无法推进
             // try_push），用「生产者置位 gap_wakeup_ + 写线程短睡复查」握手。
+            if (shutting_down) {
+                // 关停不再等空洞：等待它的生产者可能永远不来（分配了 LSN
+                // 却在 push 前死掉）。这些条目从未持久化，丢弃后由
+                // wait_durable 对相应 flush() 报错——关停路径的诚实语义。
+                // 不丢弃的话，关停会在下面的自旋里花掉 kMaxGapSpins × 500µs。
+                pending_.clear();
+                waiter_cv_.notify_all();
+                return;
+            }
             if (++gap_spins_ > kMaxGapSpins) {
-                // 生产者保证最终会 push 成功，走到这里说明有不变量被破坏
-                // （LSN 永久丢失）。继续等待会让所有 flush() 永久挂死，
-                // 故显式报错并放弃该批。
-                gap_spins_ = 0;
-                const Lsn stuck = pending_.front().lsn;
-                pending_.erase(pending_.begin());
-                report_error("LSN gap: expected lsn " +
-                                 std::to_string(next_expected_lsn_) +
-                                 ", smallest pending " + std::to_string(stuck),
-                             stuck);
-                continue;
+                // 生产者保证最终会 push 成功，走到这里说明不变量已被破坏
+                // （LSN 永久丢失）。此时段文件即将出现 LSN 空洞，
+                // durable_lsn 的「连续已落盘前缀」语义随之失效——继续跑
+                // 只会用错误的水位让 flush() 误报成功。按 fail-stop 处理
+                // （文档 13.2 的结论）：停写线程，所有等待者立即拿到错误，
+                // 引擎视为不可用，直到重新 open()/recover()。
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    running_ = false;
+                    error_msg_ =
+                        "LSN gap: expected lsn " +
+                        std::to_string(next_expected_lsn_) +
+                        ", smallest pending " +
+                        std::to_string(pending_.front().lsn) +
+                        " — writer stopped (fail-stop)";
+                    error_lsn_.store(pending_.front().lsn,
+                                     std::memory_order_release);
+                    waiter_cv_.notify_all();
+                }
+                return;
             }
             // 生产者 push 成功会置位 gap_wakeup_，据此提前结束 sleep
             gap_wakeup_.store(false, std::memory_order_relaxed);
@@ -230,6 +267,15 @@ void FlushCoordinator::writer_loop_body() {
                              : ("write failed at lsn " +
                                 std::to_string(first_failed)),
                          first_failed);
+            if (shutting_down) {
+                // 关停 + 持续写失败（如磁盘写满）：不再重试。继续重试会让
+                // writer_cv_ 的谓词（!running_）立即醒来、失败、再醒来……
+                // stop_and_join 的 join 永不返回，析构随之挂死。未持久化的
+                // 条目丢弃后由 wait_durable 对相应 flush() 报错。
+                pending_.clear();
+                waiter_cv_.notify_all();
+                return;
+            }
             // 关键：仍有未写入条目时必须再唤醒自己，否则下一轮
             // writer_cv_.wait(...) 会挂死。
             if (!pending_.empty()) {

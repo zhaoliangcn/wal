@@ -1276,6 +1276,54 @@ if (lsn > p.page_lsn) p.page_lsn = lsn;   // page_lsn 取单调最大值
 `recLSN = 首次变脏时的 LSN` 现在有确切来源，`FlushResult::rec_lsns`
 即 DPT 内容（`FlushResult::rec_lsns` 已实现返回）。
 
+#### 锁纪律：页内容变更只能在池锁内
+
+`fetch_page` 返回裸 `Page*`，调用方在**池锁外** memcpy 改页内容时，与
+`flush_dirty` 在池锁内的整页读并发。这不只是形式上的 data race（UB）：被撕裂
+的页会正常落盘，而下面这条路径（`docs/plan-bufferpool-page-race.md` §1.2）
+恢复期修不回来——
+
+1. T1 `append(UPDATE, lsn=L)` 之后、memcpy 中途被 T2 撞上；
+2. 此时 `mark_dirty(L)` 还没执行，页上 `page_lsn` 仍是旧值 L0 < L；
+3. T2 的两阶段复核通过（durable ≥ L0），把**半成品页**写盘；
+4. 崩溃。L 的记录可能尚未落盘（flush 只保证到 L0）；
+5. 恢复期 Redo 重放不含 L，事务未提交也就没有 Undo 记录——
+   **memcpy 半途的垃圾字节永久留在页上，全程无报错**。
+
+因此本页缓存有一条**纪律不变量**（写在 `buffer_pool.h` 文件头，可由评审与
+TSAN 共同验证）：
+
+> `Page::data` 与 `Page::page_lsn` 的所有访问都必须在 `mutex_` 内。
+> `fetch_page` 返回的 `Page*` 只读（且仅限单线程场景/测试）；
+> 一切内容变更走 `apply_bytes`，一切 `page_lsn` 读取走 `page_lsn()`。
+
+```cpp
+// 在池锁内一次临界区完成：取页（不在缓存则载入）→ memcpy → 标脏语义。
+// 全程持锁 ⇒ 页不可能在此期间被驱逐，调用方无需 pin/unpin。
+// lsn 语义与 mark_dirty 一致：首次变脏捕获 rec_lsn，page_lsn 取单调最大。
+Status apply_bytes(PageId id, uint32_t offset,
+                   const std::byte* img, size_t len, Lsn lsn);
+
+// 只读访问器：不在缓存即返回 kNullLsn（page_lsn 本就不持久化），
+// 替代「fetch 后锁外裸读 page_lsn」。
+Result<Lsn> page_lsn(PageId id) const;
+```
+
+选择这个方案（而不是每页一把 shared_mutex 的页级 latch）的理由：
+
+- **不新增锁、不重排锁序**。页级 latch 要求把 flush 阶段 2 改成
+  「池锁内复核 → 解池锁 → 页锁内重新复核 → 写盘」，两阶段复核的证明要整体
+  重写；本实现是单进程、页更新是微秒级 memcpy，细粒度并发的收益兑现不了。
+- **临界区增量可忽略**：一次 ≤4KB 的 memcpy，而 `flush_dirty` 本来就在池锁内
+  做整批 `store_->write`（最多 256 页 × 4KB）。
+- 副产品：同一页上的并发更新被干净串行化，消除「不同字节区间各自合法、
+  但都与整页读竞争」的灰色地带。
+
+`mark_dirty` 仍对外保留——DELETE 的 after-image 为空（只标脏、不改内容）需要它。
+生产代码里锁外改页内容的路径原本只有 `apply_change`（`src/redo.cpp`），现已被
+`apply_bytes` 收口；恢复期 Redo、运行时 abort、恢复期 Undo 共用同一函数，
+因此一处改动覆盖全部路径。
+
 #### 驱逐策略：只驱逐干净的未 pin 页
 
 容量不足时反复驱逐 `pin_count == 0 && !dirty` 的页。两者都不满足就
@@ -1339,6 +1387,12 @@ sync 就把页标成干净，「干净」的含义就退化成「已交给内核
 WAL-before-page 恰好在「结构性强制」的函数内部被违反，比不做强制更糟。
 因此重新加锁后**逐页复核** `page_lsn <= durable_lsn`，不满足则重试；
 连续 8 次仍不满足即报错并保持脏页（死循环会把负载问题伪装成挂起）。
+
+复核保证的是 **LSN 与内容的对应关系**，而不只是 LSN 数值：阶段 2 的复核与
+整页读在同一次持锁期间完成，而页内容的唯一变更入口 `apply_bytes` 持同一把锁
+（§7.8 锁纪律），所以「复核通过后写出的字节」必然就是「复核所对应的那个完整
+状态」。缺了这条纪律，复核只校验 `page_lsn` 这个数字，页内容却可以是某次
+memcpy 的半成品——WAL-before-page 形式上成立，落盘的仍是撕裂页。
 
 #### 7.9.6 Undo 的遍历语义
 
@@ -2390,6 +2444,24 @@ data/wal/
 | **P2** | `start()` 不重置 `durable_lsn_` | 重置全部状态 | — |
 | **P2** | `open()` 两次全文件扫描 | 合并为单次 `scan_segment` | — |
 | **P1** | 同目录多实例互相踩踏 → 静默数据损坏 | `DirLock`：进程内注册表 + OS advisory lock | `test_dir_lock_rejects_second_open` |
+| **P0** | `rewrite_manifest_locked` 在 `size() < 2` 时提前返回 → 截断到首段 / 回收后只剩当前段时残留旧清单，下次 `open()` 因「清单说有、文件却不在」**确定性拒绝启动**（无需崩溃即可触发） | 改为无条件重写（只剩当前段时写空清单，`manifest_load` 判不可用 → 回退全量扫描） | `test_truncate_to_first_segment_reopen` / `test_reclaim_to_current_reopen` |
+| **P1** | `truncate` / `discard_before` 先删文件后重写清单 → 「删完若干段、清单未重写」的崩溃窗口同样锁死 WAL | 重排为「内存裁剪目录 → 重写清单 → 删文件」：任何崩溃点的清单都只覆盖确定保留的段，崩溃最多让截断/回收「少做一点」 | 同上两条回归测试 |
+| **P1** | 写线程干净停机时 `wait_durable` 对未持久化目标返回 `Ok`（谓词的 `!running_` 只该负责唤醒，不该负责成功） | 停机且 `durable_lsn < target` 时显式报错 | — |
+| **P1** | 关停 + 持续写失败时写线程无限重试 → `stop_and_join()` 永不返回、析构挂死；关停中 gap 自旋同理 | 关停路径丢弃未持久化条目并退出，由 `wait_durable` 对应报错 | — |
+| **P1** | 写线程异常停止后 ring 残留条目在重启后与新分配的 LSN 撞号（`std::sort` 不稳定决定谁被写盘） | `start()` 排空并丢弃 ring 残留（从未持久化，flush 报错是诚实语义） | — |
+| **P1** | `kMaxGapSpins` 降级每 1 亿次自旋只丢 1 条记录且 `next_expected_lsn_` 不推进（约 14 小时/条） | 按本节 13.2 的结论改为 **fail-stop**：停写线程、所有 flush 立即报错 | — |
+| **P1** | `Transaction` 析构中 `abort()` 失败后仍从注册表注销 → 未回滚改动留在页上、ATT 漏记 → 未提交数据静默变可见（违反不变量 17） | abort 失败时保留注册表条目与锁（恢复期重试回滚），stderr 留痕 | — |
+| **P2** | `read_range` 的 `cur_seg_snap` 在锁外读取 → 与目录快照之间滚动段会把新当前段误判为历史段，写一半的记录被当成真实损坏报错 | 移入锁内与快照同取 | — |
+| **P2** | `truncate` 后 `pending_start_lsn_` 不重置 → 下一条 append 把边界段头 `start_lsn` 覆盖成中间值（该字段当前无读者，属潜伏缺陷） | 跟随新当前段的实际状态重置 | — |
+| **P2** | `analyze_seeded` 吞掉 scan 错误，ATT 残缺仅靠 redo 对超集的重复扫描间接兜底 | `AnalysisResult` 增加 `scan_error` 字段，`recover()` 显式检查，消除隐式耦合 | — |
+| **P1** | **BufferPool 撕页竞态**：`fetch_page` 返回裸 `Page*`，`apply_change` 在池锁外 memcpy 改页内容，与 `flush_dirty` 池锁内的整页读并发。形式上是 data race（UB），实质是把「半新半旧」的页写盘；若撕裂发生在 `append` 之后、`mark_dirty` 之前，页上 `page_lsn` 仍是旧值，WAL-before-page 复核会放行，崩溃后该撕裂**永久留在盘上**（日志里没有这条更新，恢复期 Redo 修不了它） | 立锁纪律不变量（§7.8）：页内容变更唯一入口 `BufferPool::apply_bytes`（取页→memcpy→标脏全在池锁内一次临界区完成），`page_lsn` 读取改用只读访问器 `BufferPool::page_lsn()`；`apply_change` 与 redo 的幂等探测随之收口。不新增锁、不重排锁序，两阶段复核语义不变（§7.9.5） | `wal_bgthread_test` 的 `test_bg_flush_vs_update`（4 线程 × 各自 16 字节槽位压同一页 + 后台 `flush_dirty`，在 `PageStore::write` 处逐槽校验「落盘快照必为某次完整写入」+ seq 单调 + 终态无丢失） |
+
+**后续加固（未实施）**：① 页校验和（页尾 CRC32C）——把「WAL 记录尚未落盘时
+被写盘的撕裂页」从静默损坏变成恢复期显式失败，需先定义页格式版本与旧
+`pages.dat` 的兼容策略；② `fetch_page` 改为返回不可变视图/句柄，彻底消除
+「裸指针 + 约定」对纪律的依赖；③ `ENABLE_TSAN` 进入 CI 常规矩阵
+（ThreadSanitizer 在 Windows 目标上不受支持，只能在 Linux runner 上验证）。
+
 
 ---
 

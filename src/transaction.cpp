@@ -2,6 +2,7 @@
 #include "wal/transaction.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 
 namespace wal {
@@ -36,11 +37,31 @@ Transaction::~Transaction() {
     // 会一直留在页缓存里，最终被某个无关的 flush_dirty 刷盘——把「放弃」
     // 变成「提交」。析构函数不能返回错误，所以只能尽力而为并留下痕迹。
     if (state_ == TxnRunState::kRunning) {
-        (void)abort();
+        const Status st = abort();
+        if (!st.ok()) {
+            // **abort 失败时绝不能把事务从注册表摘掉。** 未回滚的改动还在
+            // 页上、终将被刷盘；此刻把它移出活跃事务表，下一次检查点的 ATT
+            // 就不再含它，恢复期也不会 Undo——未提交数据静默变成可见数据
+            // （正是不变量 17 禁止的事故）。留在表里，恢复期会重试回滚
+            // （幂等），这才是正确的方向。锁同理必须继续持有：区间一旦
+            // 交还，别的事务就会覆盖正在回滚的中间状态。
+            //
+            // 析构函数无错可返，痕迹打到 stderr。代价是注册表里挂着一个
+            // 「活跃」事务（保留策略的 first_lsn 下界被它拉住）——那是
+            // 数据正确的保守方向，比静默泄漏未提交数据可取。
+            std::fprintf(stderr,
+                         "wal: txn %llu destructed but abort failed: %s "
+                         "(kept in txn registry for recovery-time undo)\n",
+                         static_cast<unsigned long long>(txn_id_),
+                         st.error().c_str());
+            std::fflush(stderr);
+            return;
+        }
     }
-    // 无论走到哪个分支，都不能留在活跃事务表里：一条僵尸记录会让检查点
-    // 记下一个「永远活跃」的事务，恢复时反复尝试 Undo 它（而它的日志可能
-    // 已被截断），并让保留水位被无谓地拉住。
+    // 走到这里：要么已正常结束，要么析构触发的 abort 已成功——
+    // 都不能留在活跃事务表里：一条僵尸记录会让检查点记下一个「永远活跃」
+    // 的事务，恢复时反复尝试 Undo 它（而它的日志可能已被截断），并让保留
+    // 水位被无谓地拉住。
     wal_.txn_registry().remove(txn_id_);
     // 锁必须在回滚**之后**才释放。顺序反了会在 abort 还没写完 CLR 时就把
     // 区间交还给别的事务，它会读到/覆盖正在被回滚的中间状态。

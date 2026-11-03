@@ -46,7 +46,14 @@ AnalysisResult analyze_seeded(WalEngine& wal,
     }
 
     const Result<std::vector<WalRecord>> recs = wal.scan(start_lsn, end_lsn);
-    if (!recs.ok()) return result;   // 损坏/缺失已由 scan 上报
+    if (!recs.ok()) {
+        // 错误必须随结果带走。这里返回的 ATT 只含种子、缺全部增量，调用方
+        // 若不检查 scan_error 就继续 Undo，会把检查点之后才提交的事务一并
+        // 回滚掉。（此前错误被静默丢弃，仅靠 redo 阶段对超集的重复扫描
+        // 间接兜底——那是脆弱的隐式耦合，不是保证。）
+        result.scan_error = recs.error();
+        return result;
+    }
 
     // 按 txn_id 记录「上一条日志的 LSN」，用于校验 prev_lsn 链
     std::unordered_map<uint64_t, bool> chain_broken;

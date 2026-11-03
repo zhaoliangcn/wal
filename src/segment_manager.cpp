@@ -241,10 +241,16 @@ Status SegmentManager::open() {
 }
 
 // 调用方须持有 mutex_。清单只记录已关闭段（最后一段永远重扫）。
+//
+// **size() < 2 时也必须重写（成空清单），不能提前返回。** 截断 / 回收可能
+// 正好把目录裁到只剩当前段，此时磁盘上的旧清单仍列着已被删除的段；若留着
+// 不清，下次 open() 会因「清单说有、文件却不在」拒绝启动——一次合法的
+// truncate/discard_before 就把 WAL 永久锁死（详见测试
+// test_truncate_to_first_segment_reopen / test_reclaim_to_current_reopen）。
+// 写成只有头的空清单后，manifest_load 返回「不可用」→ 回退全量扫描，安全。
 void SegmentManager::rewrite_manifest_locked() {
-    if (segments_.size() < 2) return;  // 只有当前段，无需清单
     std::vector<ManifestEntry> entries;
-    entries.reserve(segments_.size() - 1);
+    if (segments_.size() >= 2) entries.reserve(segments_.size() - 1);
     for (size_t i = 0; i + 1 < segments_.size(); ++i) {
         ManifestEntry me;
         me.seg_no = segments_[i].seg_no;
@@ -619,10 +625,15 @@ std::vector<SegmentInfo> dir;
     uint64_t hist_start_off = kSegHdrSize;
     uint64_t hist_seg_no = kNullLsn;   // hist_start_off 所属的段
     bool have_hist_off = false;
-    const uint64_t cur_seg_snap = current_seg_.load(std::memory_order_acquire);
+    uint64_t cur_seg_snap = kNullLsn;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         dir = segments_;
+        // cur_seg_snap 必须与目录快照在**同一把锁**内取：若在锁外先读，
+        // 写线程可能在两步之间滚动段——快照里已有的新当前段会被误判成
+        // 历史段（is_last=false），于是它尾部一条尚未写完的记录被当成
+        // 「历史段真实损坏」报错。
+        cur_seg_snap = current_seg_.load(std::memory_order_acquire);
         const size_t cur = current_index_locked();
         if (cur != kNoSegment) {
             auto it = index_.upper_bound(start);
@@ -878,30 +889,40 @@ Result<size_t> SegmentManager::discard_before(Lsn lsn) {
     io::close(fd_);
     fd_ = -1;
 
+    // 待删段的段号先取出来：目录马上要裁剪。
+    std::vector<uint64_t> doomed;
     for (size_t i = 0; i < keep_from; ++i) {
+        doomed.push_back(segments_[i].seg_no);
+    }
+    // 段目录先在内存中裁剪。注意：裁剪后段号**不连续**（起点不再是 0）。
+    segments_.erase(segments_.begin(),
+                    segments_.begin() + static_cast<std::ptrdiff_t>(keep_from));
+
+    // **清单必须先于删文件重写**（与 truncate 同理）：先重写成只覆盖保留段，
+    // 任何崩溃点的清单都不会引用已删除的段；崩溃只会让没删完的头部段
+    // 「复活」（回收少做一点），绝不会让下次 open 拒绝启动。
+    rewrite_manifest_locked();
+
+    for (const uint64_t seg : doomed) {
         std::error_code ec;
-        fs::remove(dir_ + "/" + segment_filename(segments_[i].seg_no), ec);
+        fs::remove(dir_ + "/" + segment_filename(seg), ec);
         if (ec) {
             // 段文件删不掉（例如仍被外部进程打开）必须报错。
             // 静默跳过会让「目录里少了文件但清单还记着」，下次 open
             // 就会因「清单说有、文件没有」而拒绝启动。
             return Result<size_t>::Err("remove segment failed: " +
-                                       segment_filename(segments_[i].seg_no));
+                                       segment_filename(seg));
         }
         // 边车索引必须与段文件同生共死
-        seg_index_remove(dir_ + "/" + seg_index_filename(segments_[i].seg_no));
-        hist_index_.erase(segments_[i].seg_no);
+        seg_index_remove(dir_ + "/" + seg_index_filename(seg));
+        hist_index_.erase(seg);
     }
-
-    // 段目录与清单同步裁剪。注意：裁剪后段号**不连续**（起点不再是 0）。
-    segments_.erase(segments_.begin(),
-                    segments_.begin() + static_cast<std::ptrdiff_t>(keep_from));
 
     // 重新定位写位置：最老的那段现在可能是新段 0，也可能仍不是当前段。
     const uint64_t new_cur = segments_.back().seg_no;
     const Status st = roll_to_locked(new_cur);
     if (!st.ok()) return Result<size_t>::Err(st.error());
-    rewrite_manifest_locked();
+    // （清单已在删除文件之前重写完毕；roll_to_locked 此时不再追加条目。）
 
     return Result<size_t>::Ok(keep_from);
 }
@@ -933,21 +954,35 @@ Status SegmentManager::truncate(Lsn lsn) {
         io::close(fd_);
         fd_ = -1;
     }
-for (size_t i = boundary + 1; i < segments_.size(); ++i) {
+
+    // 待删段的段号先取出来：目录马上要裁剪，循环里不能再引用 segments_。
+    std::vector<uint64_t> doomed;
+    for (size_t i = boundary + 1; i < segments_.size(); ++i) {
+        doomed.push_back(segments_[i].seg_no);
+    }
+    // 目录先在内存中裁到 [0, boundary]。段号仍连续——这正是「保留边界段而非
+    // 当前段」的原因：保留当前段会在它与边界段之间留下无法填补的段号缺口。
+    segments_.resize(boundary + 1);
+
+    // **清单必须先于删文件重写。** 顺序反过来（先删后写）时，「删完若干段、
+    // 清单还没重写」的崩溃会让清单列着磁盘上已不存在的段，下次 open 直接
+    // 拒绝启动。先重写后删除，则任何崩溃点的清单都只覆盖确定保留的段：
+    // 崩溃只会让删不完的尾部段「复活」（截断丢失，与 FAULT_POINT 之前的
+    // 语义一致），绝不会让 WAL 打不开。
+    rewrite_manifest_locked();
+
+    for (const uint64_t seg : doomed) {
         std::error_code ec;
-        fs::remove(dir_ + "/" + segment_filename(segments_[i].seg_no), ec);
+        fs::remove(dir_ + "/" + segment_filename(seg), ec);
         // 边车索引必须与段文件同生共死：段没了索引留着，会让 read_range
         // 以为还有历史段可读（实际是段缺失报错），或读到已删除的偏移。
-        seg_index_remove(dir_ + "/" + seg_index_filename(segments_[i].seg_no));
-        hist_index_.erase(segments_[i].seg_no);
+        seg_index_remove(dir_ + "/" + seg_index_filename(seg));
+        hist_index_.erase(seg);
         if (ec) {
             return Status::Err("remove segment failed: " +
-                               segment_filename(segments_[i].seg_no));
+                               segment_filename(seg));
         }
     }
-    // 目录裁到 [0, boundary]。段号仍连续——这正是「保留边界段而非当前段」
-    // 的原因：保留当前段会在它与边界段之间留下无法填补的段号缺口。
-    segments_.resize(boundary + 1);
 
     // 3. 打开边界段作为新的当前段
     current_path_ = dir_ + "/" + segment_filename(keep_seg);
@@ -957,6 +992,10 @@ for (size_t i = boundary + 1; i < segments_.size(); ++i) {
 
     const ScanResult scan = scan_segment(current_path_, keep_seg);
     if (!scan.error.empty()) return Status::Err(scan.error);
+    // pending_start_lsn_ 是「当前段还没有首条记录」的标记，必须跟新当前段
+    // 的实际状态走。truncate 换了当前段却不重置的话，上一段遗留的 true 会让
+    // 下一条 append 把边界段的段头 start_lsn 覆盖成日志中间的 LSN。
+    pending_start_lsn_ = (scan.first_lsn == kNullLsn);
 
     // 4. 定位 lsn 边界并截断
     uint64_t cut = scan.valid_bytes;
@@ -985,9 +1024,7 @@ if (io::truncate(fd_, cut) != 0) {
     // file_end_lsn_ 必须同步回退：否则 recover() 会用陈旧的末尾 LSN 重置
     // LSN 分配器，导致已截断的 LSN 被重新分配（文件内出现重复 LSN）
     reindex_current();
-    // 段被删除后清单条目失效，必须重写（清单多出已删段会让下次 open
-    // 误判为数据缺失）
-    rewrite_manifest_locked();
+    // （清单已在删除文件之前重写，见上方 rewrite_manifest_locked 的说明。）
     // 崩溃点：截断已落盘（恢复应反映截断后的状态）
     FAULT_POINT("wal_after_truncate");
     return Status::Ok();

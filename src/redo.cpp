@@ -24,27 +24,13 @@ Status apply_change(BufferPool& pool, const DataChange& c, Lsn lsn,
         // 完整的行级删除语义需上层定义，见 design 7.9。
         return pool.mark_dirty(c.page_id, lsn);
     }
+    if (img.empty()) return Status::Ok();   // undo 无可恢复字节：原为 no-op
 
-    Result<Page*> got = pool.fetch_page(c.page_id);
-    if (!got.ok()) return Status::Err(got.error());
-
-    Status result = Status::Ok();
-    const size_t off = c.offset_in_page;
-    // 页指针在 unpin 前一直有效。越界要**先 unpin 再返回**——
-    // 漏掉会永久占住页帧，最终把页缓存耗尽（表现为莫名其妙的容量错误）。
-    if (off + img.size() > got.value()->data.size()) {
-        result = Status::Err("apply_change: offset " + std::to_string(off) +
-                             " + len " + std::to_string(img.size()) +
-                             " exceeds page size " +
-                             std::to_string(got.value()->data.size()));
-    } else if (!img.empty()) {
-        std::memcpy(got.value()->data.data() + off, img.data(), img.size());
-        result = pool.mark_dirty(c.page_id, lsn);
-    }
-
-    const Status up = pool.unpin_page(c.page_id);
-    if (result.ok() && !up.ok()) return Status::Err(up.error());
-    return result;
+    // 页内容的变更必须走 apply_bytes：「取页 → memcpy → 标脏」在同一次
+    // 池锁临界区内完成。原先这里是 fetch → 锁外 memcpy → mark_dirty，
+    // 与 flush_dirty 锁内的整页读并发，会把撕裂页写进磁盘。
+    return pool.apply_bytes(c.page_id, c.offset_in_page, img.data(),
+                            img.size(), lsn);
 }
 
 Result<RedoResult> redo(WalEngine& wal, BufferPool& pool, Lsn start_lsn,
@@ -75,13 +61,12 @@ Result<RedoResult> redo(WalEngine& wal, BufferPool& pool, Lsn start_lsn,
         }
 
         // 幂等判据。必须先看 page_lsn 再决定是否应用。
-        Result<Page*> probe = pool.fetch_page(c.value().page_id);
+        // 用只读访问器而不是 fetch + 锁外裸读：后者与 apply_bytes 锁内写
+        // page_lsn 构成 data race（撕裂读），fetch 还有一次无谓的载入副作用。
+        const Result<Lsn> probe = pool.page_lsn(c.value().page_id);
         if (!probe.ok()) return Result<RedoResult>::Err(probe.error());
-        const Lsn cur = probe.value()->page_lsn;
-        const Status unpin = pool.unpin_page(c.value().page_id);
-        if (!unpin.ok()) return Result<RedoResult>::Err(unpin.error());
 
-        if (cur >= rec.header.lsn) {
+        if (probe.value() >= rec.header.lsn) {
             ++res.skipped;
             continue;
         }

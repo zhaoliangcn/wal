@@ -29,6 +29,8 @@ using DirtyPageTable = std::map<PageId, Lsn>;
 Lsn compute_redo_start(const DirtyPageTable& dpt);
 
 // 应用一条数据变更到页上，并推进 page_lsn。
+// 页内容的实际写入收敛到 `BufferPool::apply_bytes`（池锁内完成），
+// 调用方不得再自行 fetch → 锁外 memcpy → mark_dirty。
 // lsn 必须是**将要写入日志的动作**的 LSN：
 //   · 正向更新用原记录的 LSN
 //   · 回滚用新写 CLR 的 LSN（不是原记录 LSN！）
