@@ -274,8 +274,8 @@ public:
         if (it != pages.end()) out = it->second;
         return Status::Ok();
     }
-    Status write(PageId id, const std::vector<std::byte>& d) override {
-        pending[id] = d;
+    Status write(PageId id, const std::vector<std::byte>& data) override {
+        pending[id] = data;
         return Status::Ok();
     }
     Status sync() override {

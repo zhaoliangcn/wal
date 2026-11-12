@@ -53,9 +53,18 @@ struct RedoResult {
 Result<RedoResult> redo(WalEngine& wal, BufferPool& pool, Lsn start_lsn,
                         Lsn end_lsn);
 
-// Undo：回滚 Analysis 中所有活跃事务。沿 prev_lsn 链回退，
+// Undo：回滚 Analysis 中所有活跃事务。
+//
+// **所有 loser 的回滚动作按全局 LSN 降序交错执行**（ARIES 标准 Undo 顺序），
+// 不是「逐个事务完整回滚」：两个未提交事务写过同一字节时，只有全局降序
+// 才能把它们从历史里一致地减掉（逐个回滚会把时序压扁，留下中间状态的值）。
 // 每回滚一条写一条 CLR（CLR 的 prev_lsn 复用为 undo_next_lsn），
-// 事务回滚完毕后写 ABORT。
+// 事务回滚完毕后写 ABORT（prev_lsn 指向该事务自己的最后一条 CLR）。
+//
+// 残余约束：无锁事务（Transaction 不传 LockManager）与**已提交**事务写过
+// 同一字节时，loser 的 before-image 仍会覆盖 winner 的值——严格 2PL 下
+// 不存在这种交错，实现无法弥补「读到的就是脏值」。无锁模式仅供单线程 /
+// 区间不相交场景（见 transaction.h）。
 struct UndoResult {
     size_t records_undone{0};
     size_t clrs_written{0};

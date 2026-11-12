@@ -86,7 +86,8 @@ public:
     std::string text(PageId id, size_t off, size_t n) const {
         std::vector<std::byte> tmp(kPageSize, std::byte{0});
         const auto it = pages.find(id);
-        const std::vector<std::byte>& d = (it != pages.end()) ? it->second : tmp;
+        const std::vector<std::byte>& d =
+            (it != pages.end()) ? it->second : tmp;
         return std::string(reinterpret_cast<const char*>(d.data()) + off, n);
     }
     std::map<PageId, std::vector<std::byte>> pages;
@@ -105,8 +106,8 @@ public:
     Status read(PageId id, std::vector<std::byte>& out) override {
         return t_->read(id, out);
     }
-    Status write(PageId id, const std::vector<std::byte>& d) override {
-        return t_->write(id, d);
+    Status write(PageId id, const std::vector<std::byte>& data) override {
+        return t_->write(id, data);
     }
     Status sync() override { return t_->sync(); }
 

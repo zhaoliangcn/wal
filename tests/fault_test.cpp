@@ -380,7 +380,9 @@ void test_crash_during_segment_roll(const std::string& base,
                       "阶段 2 的 flush 挂住了：写线程没能落盘某条记录。"
                       "段头未被重建时 append 会在读段头处失败，记录被吞掉，"
                       "durable_lsn 便永远到不了");
+#ifdef FAULT_INJECTOR
             FaultInjector::disarm_all();
+#endif
             bail_on_hang("段滚动崩溃后写线程卡住（段头未重建?）");
         }
     }

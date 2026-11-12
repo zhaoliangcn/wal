@@ -1,5 +1,5 @@
 #pragma once
-// data_record.h —— 数据类记录（UPDATE / INSERT / DELETE）的 body 格式
+// data_record.h —— 数据类记录（UPDATE）的 body 格式
 //
 // body 的布局（本项目自定义，24 字节头 + old + new）：
 //
@@ -9,19 +9,29 @@
 //   12      4     old_len
 //   16      4     new_len
 //   20      4     reserved（0）
-//   24      old_len  旧值字节（INSERT 时为 0）
-//   24+old  new_len  新值字节（DELETE 时为 0）
+//   24      old_len  旧值字节
+//   24+old  new_len  新值字节
 //
 // **必须同时记录旧值**：只有新值的日志无法 Undo。这是 WAL 记录
 // 必须携带 before-image 的原因。
 //
-// **UPDATE 的 old_len 必须等于 new_len。** Undo 是按字节区间拷贝
-// before-image 回页上，无法把区间缩短。若允许长度变化，回滚后会在尾部留下
-// 残留字节（实测：old="keep" new="dirty" → 回滚得到 "keepy"）。
-// 这类变长更新需要额外的「区间截断」元数据，当前未支持。
+// **old_len 必须等于 new_len。** Undo 是按字节区间拷贝 before-image 回页上，
+// 无法把区间缩短。若允许长度变化，回滚后会在尾部留下残留字节
+//（实测：old="keep" new="dirty" → 回滚得到 "keepy"）。这类变长更新需要
+// 额外的「区间截断」元数据，当前未支持。
 //
-// 空 body（非数据记录，或尚未接入 redo 的记录）在 Analysis 中按
-// 「不参与 redo/undo」处理，不应被误判为损坏。
+// ⚠️ **INSERT / DELETE 记录类型是保留项，当前没有实现**：
+// format.h 里的 RecordType::INSERT / DELETE 值已定义，但本引擎没有任何
+// 产生它们的 API——Transaction::update 只写等长 UPDATE。更关键的是语义链
+// 并不支持它们：
+//   · DELETE 的 after-image 为空，redo 只能 mark_dirty，页内容无法「删除」；
+//   · INSERT 的 before-image 为空，undo 是 no-op，回滚不了「插入」；
+//   · 变长语义与上面的等长约束直接冲突。
+// 在实现真正的行级变长语义（含页内截断元数据）之前，**不要**写这两种
+// 记录——redo/undo 路径会在 validate_update_lengths 处拒绝它们。
+//
+// 空 body（非数据记录）在 Analysis 中按「不参与 redo/undo」处理，
+// 不应被误判为损坏。
 #include <cstdint>
 #include <vector>
 
@@ -64,7 +74,9 @@ Result<DataChange> decode_data_change(const std::vector<std::byte>& body);
 // 违反时返回错误，而不是留到 undo 阶段产生残留字节。
 Status validate_update_lengths(const DataChange& c);
 
-// 是否是一个可解析的数据变更记录
+// body **形似**一条数据变更记录（长度 >= 24 字节头）。这只是启发式：
+// 它拿不到记录头的 RecordType，无法真正区分「数据记录」与「恰好够长的
+// 其他 body」。仅用于诊断/测试；生产代码请以 RecordType 为准。
 bool is_data_change(const std::vector<std::byte>& body);
 
 }  // namespace wal

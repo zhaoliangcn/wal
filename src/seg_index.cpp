@@ -53,7 +53,7 @@ bool seg_index_write(const std::string& path, uint64_t seg_no,
     }
 
     // CRC 口径与 manifest 一致：把 crc 字段清零后对整个缓冲区算一次，
-    // 直接存结果（crc32c() 内部已完成前后折叠，不要再取反）。
+    // 直接存结果（crc32c() 已含 init 与末尾取反，不要再取反一次）。
     h.crc32c = 0;
     std::memcpy(buf.data(), &h, sizeof(h));
     h.crc32c = crc32c(buf.data(), buf.size());
@@ -127,7 +127,7 @@ bool seg_index_read(const std::string& path, uint64_t expect_seg_no,
     }
 
     // CRC 口径与写入端一致：crc 字段清零后整块算，比对直接相等
-    // （不要再取反——crc32c() 内部已折叠）。
+    // （不要再取反——crc32c() 已做 init 与末尾取反）。
     std::vector<std::byte> all(need);
     std::memcpy(all.data(), &h, sizeof(h));
     if (!body.empty()) {

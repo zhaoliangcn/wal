@@ -55,6 +55,8 @@ Status WalEngine::open() {
         coordinator_.reset();
         return st;
     }
+    // 写线程已在运行后才开始接受记录
+    accepting_.store(true, std::memory_order_release);
 
     return Status::Ok();
 }
@@ -78,6 +80,21 @@ Result<Lsn> WalEngine::append(RecordType type, uint64_t txn_id, Lsn prev_lsn,
             "engine is in recovery mode: append is rejected until recovery "
             "finishes (otherwise recovery could undo a transaction that has "
             "already reported commit success)");
+    }
+
+    // 维护窗口（truncate / recover）持独占锁跨越「停写线程 → 重置分配器 →
+    // 重启写线程」。append 全程持共享锁，保证这里的 LSN 分配与 push 不会
+    // 落在窗口内部而随后被丢弃、LSN 被复用。
+    //
+    // 必须在**分配 LSN 之前**检查 accepting_：旧的检查只在 try_push 失败
+    // 后看 running()，而 stop 之前的 append 能成功 push，之后被 start() 的
+    // drain_all 丢弃 —— 调用方却已拿到 Ok(lsn)，记录从未持久化。
+    std::shared_lock<std::shared_mutex> maintenance(maintenance_gate_);
+    if (!accepting_.load(std::memory_order_acquire) ||
+        !coordinator_->running()) {
+        return Result<Lsn>::Err(
+            "wal writer is not accepting records (maintenance in progress or "
+            "writer stopped); record was not assigned an LSN");
     }
 
     // 1. 分配 LSN 并构造记录（CRC 在 Make 内计算）
@@ -132,9 +149,31 @@ Result<std::vector<WalRecord>> WalEngine::scan(Lsn start, Lsn end) const {
     return segments_.read_range(start, end);
 }
 
+Result<size_t> WalEngine::scan_stream(
+    Lsn start, Lsn end, const SegmentManager::RecordSink& sink) const {
+    return segments_.read_range_stream(start, end, sink);
+}
+
 Status WalEngine::truncate(Lsn lsn) {
     if (!coordinator_) return Status::Err("truncate: engine not open");
     if (in_recovery()) return Status::Err("truncate: engine is in recovery mode");
+    // kNullLsn == 0，截断语义是「移除所有 lsn >= 给定值」。传入 0 会删掉
+    // 整份 WAL（包括唯一可用的检查点）。这是已运行证实的清库路径，
+    // 必须在最低层拒绝——上层 compute_truncate_lsn 的修复只是第一道防线。
+    if (lsn == kNullLsn) {
+        return Status::Err(
+            "truncate: refusing kNullLsn/0 — it would erase the entire WAL "
+            "(including the checkpoint). Pass a real truncate watermark.");
+    }
+
+    // 锁序：append_gate 独占 → maintenance 独占。
+    // 先等所有在途 update/commit/abort 完成（它们持 append_gate 共享，
+    // 且把「append → apply」当作一个整体），再进入维护窗口。否则一个
+    // 已 append、尚未 apply 的 UPDATE 会被截断丢弃，页却随后被标脏。
+    std::unique_lock<std::shared_mutex> txn_gate(registry_->append_gate());
+    std::unique_lock<std::shared_mutex> maintenance(maintenance_gate_);
+    // 进入窗口：新 append 必须在分配 LSN 之前被拒绝
+    accepting_.store(false, std::memory_order_release);
 
     // **必须先停写线程，再截断。**
     //
@@ -155,6 +194,7 @@ Status WalEngine::truncate(Lsn lsn) {
     if (!st.ok()) {
         // 截断失败意味着段状态已不可信。不重启写线程：让它继续在一个
         // 未知状态上跑，比明确停用更危险。调用方应把引擎视为已关闭。
+        // accepting_ 保持 false，后续 append 会被明确拒绝而不是假持久化。
         return st;
     }
 
@@ -165,7 +205,12 @@ Status WalEngine::truncate(Lsn lsn) {
     const Lsn end = segments_.file_end_lsn();
     allocator_.reset(end == kNullLsn ? 1 : end + 1);
 
-    return coordinator_->start();
+    const Status start_st = coordinator_->start();
+    if (!start_st.ok()) {
+        return start_st;   // 写线程没起来：accepting_ 继续保持 false
+    }
+    accepting_.store(true, std::memory_order_release);
+    return Status::Ok();
 }
 
 Result<size_t> WalEngine::discard_before(Lsn lsn) {
@@ -174,6 +219,11 @@ Result<size_t> WalEngine::discard_before(Lsn lsn) {
         return Result<size_t>::Err(
             "discard_before: engine is in recovery mode");
     }
+    // 与 truncate 的维护窗口串行：两者都会裁剪段目录并重开当前段 fd，
+    // 并发执行会让「清单已重写、文件已删除、fd 已换」三者的顺序错乱。
+    // 这里不需要 accept false：append 只是追加当前段，SegmentManager 的
+    // mutex_ 会与裁剪/重开串行化。
+    std::unique_lock<std::shared_mutex> maintenance(maintenance_gate_);
     return segments_.discard_before(lsn);
 }
 
@@ -202,6 +252,29 @@ SegmentManager::ReadStats WalEngine::read_stats() const {
 
 Result<Lsn> WalEngine::recover() {
     if (!coordinator_) return Result<Lsn>::Err("engine not open");
+
+    // 低层 recover() 也必须进入恢复模式：它重开段文件、重置 LSN 分配器，
+    // 若别的线程此刻 append 并提交，恢复随后会把它 Undo 掉（假持久化）。
+    // 作用域到此函数结束为止——这里不能长期置位，否则会让后续正常写入
+    // 永远被拒。
+    //
+    // 注意：上层恢复入口 recover(wal, pool)（checkpoint.cpp）**不调用**本
+    // 函数——它自己做扫描 + redo + undo，不停写线程、不进维护窗口，只持
+    // append_gate 独占（CLR 要靠写线程组提交落盘）。两个入口各自进入恢复
+    // 模式，begin_recovery 的 CAS 保证不会嵌套。
+    const Status mode = begin_recovery();
+    if (!mode.ok()) return Result<Lsn>::Err(mode.error());
+    struct RecoveryModeGuard {
+        WalEngine* w;
+        ~RecoveryModeGuard() { w->end_recovery(); }
+    } mode_guard{this};
+
+    // 与 truncate 相同的维护窗口：append_gate 独占 → maintenance 独占。
+    // 恢复期间不允许任何事务在「append → apply」中途被重置打断。
+    std::unique_lock<std::shared_mutex> txn_gate(registry_->append_gate());
+    std::unique_lock<std::shared_mutex> maintenance(maintenance_gate_);
+    accepting_.store(false, std::memory_order_release);
+
     // 先停写线程并 join，避免 recover 重开段文件与写线程竞争 fd_
     coordinator_->stop_and_join();
 
@@ -217,6 +290,7 @@ Result<Lsn> WalEngine::recover() {
     st = coordinator_->start();
     if (!st.ok()) return Result<Lsn>::Err(st.error());
 
+    accepting_.store(true, std::memory_order_release);
     return Result<Lsn>::Ok(end);
 }
 

@@ -27,6 +27,17 @@ namespace wal {
 enum class TxnRunState {
     kNew,       // 尚未 BEGIN
     kRunning,   // 可写
+    // COMMIT 记录已 append，但 flush 尚未成功。此时事务既不能当已提交
+    // （提交未持久化），也不能回滚（日志链上已有 COMMIT，再写 CLR 会让
+    // Analysis 看到「已注销事务的后续记录」而拒绝恢复）。唯一安全的动作
+    // 是重试 flush 或把引擎按 fail-stop 处理。
+    kCommitPending,
+    // ABORT 记录已 append（此前 CLR 已全部写完），但 flush / flush_dirty /
+    // 注销 尚未完成。此时**绝不能重走回滚**：再写一遍 CLR + ABORT 会让
+    // 日志里出现「ABORT 之后的 CLR/第二条 ABORT」，Analysis 把已注销事务
+    // 的后续记录判成链断裂，整份 WAL 拒绝恢复。唯一安全的动作是重试
+    // abort()（只重 flush + 收尾），或把引擎按 fail-stop 处理。
+    kAbortPending,
     kCommitted, // 已提交，终态
     kAborted,   // 已回滚，终态
 };
@@ -35,9 +46,15 @@ class Transaction {
 public:
     // 不自动 BEGIN——显式调用 begin()，避免「构造即有副作用」。
     //
-    // locks 可为 nullptr（单线程、无并发场景）。但**并发场景下必须传入**：
-    // 没有锁，事务 A 的 abort 会把它的 before-image 写回，覆盖掉事务 B
-    // 已提交的改动——这是静默的数据损坏，不是丢更新那么轻。见 lock_manager.h。
+    // locks 可为 nullptr（单线程、区间不相交的场景）。但**并发场景下必须
+    // 传入**，且这一约束没有实现层兜底：
+    //   · 运行时：没有锁，事务 A 的 abort 会把它的 before-image 写回，覆盖
+    //     掉事务 B 已提交的改动——静默数据损坏，不是丢更新那么轻。
+    //   · 崩溃恢复：恢复期 Undo 按**全局 LSN 降序**回滚所有 loser（见
+    //     redo.h），loser 之间的重叠可以一致地减掉；但 loser 与 **winner**
+    //     （崩溃前已提交者）写过同一字节时，loser 的 before-image 仍会盖掉
+    //     winner 的值——「读到的就是脏值」，任何回滚顺序都救不了。
+    //   严格 2PL（传入 locks）下不存在这两种交错。见 lock_manager.h。
     Transaction(WalEngine& wal, BufferPool& pool, uint64_t txn_id);
     Transaction(WalEngine& wal, BufferPool& pool, uint64_t txn_id,
                 LockManager& locks);
@@ -81,6 +98,11 @@ private:
     // 非 running 状态时的操作一律拒绝——已提交的事务再写日志是逻辑错误。
     Status require_running(const char* what) const;
 
+    // kAbortPending 的收尾：flush(ABORT) → flush_dirty → 注销 + 放锁。
+    // 幂等：只重做持久化与收尾，不追加任何记录、不再回滚。
+    // 调用方须已持有 append_gate 共享锁（收尾要把事务从 ATT 摘除）。
+    Status finalize_abort();
+
     WalEngine& wal_;
     BufferPool& pool_;
     uint64_t txn_id_;
@@ -88,6 +110,15 @@ private:
     LockManager* locks_{nullptr};
     TxnRunState state_{TxnRunState::kNew};
     Lsn last_lsn_{kNullLsn};
+    // COMMIT 记录是否已经 append（用于 commit 的幂等重试：flush 失败后
+    // 再次调用 commit 不得追加第二条 COMMIT）。
+    bool commit_appended_{false};
+    Lsn commit_lsn_{kNullLsn};
+    // ABORT 记录是否已经 append（语义与 commit_appended_ 对称）：undo/CLR
+    // 已全部完成、ABORT 已追加但持久化/收尾未确认。此后 abort() 只重做
+    // flush(abort_lsn_) + flush_dirty + 注销，不再碰日志链。
+    bool abort_appended_{false};
+    Lsn abort_lsn_{kNullLsn};
 };
 
 // 分配一个当前未使用的事务号。仅测试与单机单写场景可用。

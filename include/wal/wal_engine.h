@@ -2,6 +2,8 @@
 // wal_engine.h —— WAL 引擎门面 API：append / flush / scan / truncate
 #include <atomic>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -39,9 +41,21 @@ public:
     // 读出 [start, end) 范围内的记录
     Result<std::vector<WalRecord>> scan(Lsn start, Lsn end) const;
 
+    // scan 的流式版本：逐条交给 sink，不物化整个区间。恢复路径
+    // （analysis / redo / find_last_checkpoint）必须用它——面对整份日志时
+    // 全量物化是 OOM 风险。sink 返回非 Ok 即中止并向上传播错误。
+    // 返回成功交付的记录数。
+    Result<size_t> scan_stream(Lsn start, Lsn end,
+                               const SegmentManager::RecordSink& sink) const;
+
     // 截断：移除所有 lsn >= 给定值的记录。
     // 完全落在范围内的整段会被删除；跨越段边界时截断边界段的尾部。
     // 若截断点落在历史段（当前段被清空），返回错误并要求调用方重新 open()。
+    //
+    // ⚠️ 截断会把 LSN 空间回绕。页缓存里遗留的 page_lsn/rec_lsn 属于旧纪元，
+    // 必须同步清理——持有 BufferPool 的调用方请用 `truncate_wal(wal, pool, lsn)`
+    // （checkpoint.h），它会先刷脏页、截断后清理页元数据。本函数单独使用时
+    // 只保证 WAL 自身一致，不保证外部页缓存状态可用。
     Status truncate(Lsn lsn);
 
     // 保留策略专用：丢弃**头部**所有 last_lsn < lsn 的整段（段粒度）。
@@ -129,6 +143,27 @@ private:
     // analysis.h → wal_engine.h 的循环包含。
     std::unique_ptr<TxnRegistry> registry_;
     std::atomic<bool> recovering_{false};
+
+    // ---- 维护窗口闸门 --------------------------------------------------
+    //
+    // `append()` 持**共享**锁跨越「分配 LSN + push 进 ring」；
+    // `truncate()` / `recover()` 持**独占**锁跨越
+    // stop → 改状态 → 重开段 → 重置分配器 → start 的整段窗口。
+    //
+    // 没有它时存在假持久化：某线程在 `stop_and_join()` 之前成功 push，
+    // `append()` 返回 Ok(lsn)，随后维护流程把这条 ring 残留丢弃并
+    // `allocator_.reset(file_end+1)` 复用同一个 LSN。原调用方之后
+    // `flush(lsn)` 可能因为新记录占用同一 LSN 而返回 OK——它的数据从未落盘。
+    //
+    // 锁序：append_gate（事务/检查点用）→ maintenance_gate_。
+    // truncate/recover 先取 append_gate 独占、再取本闸门，顺序一致；
+    // 事务在 update/commit 里先取 append_gate 共享，再经 append() 取本闸门
+    // 共享。不会出现「持 maintenance 等 append_gate」的逆序。
+    std::shared_mutex maintenance_gate_;
+    // 写线程是否接受新记录。在维护窗口内置 false，**在分配 LSN 之前**检查。
+    // 仅靠 coordinator_->running() 不够：running 只在 stop 之后才变 false，
+    // 而 stop 之前的 append 会被之后的 reset 丢弃。
+    std::atomic<bool> accepting_{false};
 };
 
 }  // namespace wal

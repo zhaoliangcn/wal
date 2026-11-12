@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 
+#include "wal/crc32c.h"
 #include "wal/wal_io.h"
 
 namespace fs = std::filesystem;
@@ -15,6 +16,12 @@ namespace {
 
 std::vector<std::byte> zero_page() {
     return std::vector<std::byte>(kPageSize, std::byte{0});
+}
+
+// 页尾块 CRC：覆盖页数据，标准 CRC-32C（与 format.cpp 的记录口径一致：
+// 原始状态 0xFFFFFFFF 起步、续算、最后统一取反一次）。
+uint32_t page_trailer_crc(const std::byte* data) {
+    return crc32c_extend(0xFFFFFFFFu, data, kPageSize) ^ 0xFFFFFFFFu;
 }
 
 }  // namespace
@@ -36,25 +43,76 @@ FilePageStore::~FilePageStore() {
 
 Status FilePageStore::read(PageId id, std::vector<std::byte>& out) {
     std::lock_guard<std::mutex> lock(mutex_);
+    out.assign(kPageSize, std::byte{0});
     if (fd_ < 0) return Status::Err("page store not open: " + path_);
-    out = zero_page();
 
-    const uint64_t off = id * static_cast<uint64_t>(kPageSize);
-    const ssize_t n = io::pread(fd_, out.data(), kPageSize, off);
+    // **必须读进槽位大小的临时缓冲**：pread 的目标缓冲若只有 kPageSize 而
+    // 请求长度是 kPageSlotSize，每次读已有页都会越界写 16 字节——堆被静默
+    // 破坏，MSVC Debug CRT 会在之后的 free 处弹断言对话框（表现为测试
+    // 「挂死」；cdb 抓到的正是 _CrtDbgReport → MessageBox）。
+    std::vector<std::byte> slot(kPageSlotSize);
+    const uint64_t off = id * static_cast<uint64_t>(kPageSlotSize);
+    const ssize_t n = io::pread(fd_, slot.data(), slot.size(), off);
     if (n < 0) return Status::Err("page read failed at id " + std::to_string(id));
-    if (n < static_cast<ssize_t>(kPageSize)) {
+    if (n < static_cast<ssize_t>(slot.size())) {
         // 文件尚不存在这一页（尾部短读）。保持零页即可：新页天然无内容，
-        // 不算错误——读旧页时这部分应为 0，尾部短读只可能是新页。
+        // 不算错误——尾部短读只可能是「槽位从未被完整写过」的新页。
+        // 槽位完整但内容损坏的情况走下面的校验路径，不会到这里。
+        return Status::Ok();
     }
+
+    PageTrailer tr;
+    std::memcpy(&tr, slot.data() + kPageSize, sizeof(tr));
+    if (tr.magic != kPageTrailerMagic) {
+        // **全零槽位是「从未写过的页」，不是损坏**：pwrite 会把文件稀疏地
+        // 扩展到所写槽位的末尾，中间从未写过的槽位读出来就是全零（短读判定
+        // 只对文件尾有效，覆盖不了这种文件内部的洞）。真实写过的页尾块必然
+        // 带非零 magic，所以「整个槽位全零」可以安全地按新页处理。
+        // 撕裂写的残留不会是全零——它至少带着被写了一半的页数据。
+        bool all_zero = true;
+        for (std::byte b : slot) {
+            if (b != std::byte{0}) { all_zero = false; break; }
+        }
+        if (!all_zero) {
+            return Status::Err(
+                "page " + std::to_string(id) +
+                " is corrupt: trailer magic mismatch (torn page or bit rot; "
+                "the page image on disk cannot be trusted)");
+        }
+        return Status::Ok();   // out 已是零页
+    }
+    if (page_trailer_crc(slot.data()) != tr.crc32c) {
+        return Status::Err(
+            "page " + std::to_string(id) +
+            " is corrupt: trailer checksum mismatch (torn page or bit rot; "
+            "the page image on disk cannot be trusted)");
+    }
+    std::memcpy(out.data(), slot.data(), kPageSize);   // 剥掉尾块，只回页数据
     return Status::Ok();
 }
 
 Status FilePageStore::write(PageId id, const std::vector<std::byte>& data) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (fd_ < 0) return Status::Err("page store not open: " + path_);
-    const uint64_t off = id * static_cast<uint64_t>(kPageSize);
-    const ssize_t n = io::pwrite(fd_, data.data(), data.size(), off);
-    if (n != static_cast<ssize_t>(data.size())) {
+    if (data.size() != kPageSize) {
+        return Status::Err("page write: size " +
+                           std::to_string(data.size()) +
+                           " != kPageSize (page " + std::to_string(id) + ")");
+    }
+    PageTrailer tr;
+    tr.magic = kPageTrailerMagic;
+    tr.crc32c = page_trailer_crc(data.data());
+    tr.reserved = 0;
+
+    // 数据 + 尾块一次 pwrite 写完整槽位，尽量缩小撕裂窗口；撕裂本身
+    // 由读取端的校验兜底（显式报错，绝不静默补零）。
+    std::vector<std::byte> slot(kPageSlotSize);
+    std::memcpy(slot.data(), data.data(), kPageSize);
+    std::memcpy(slot.data() + kPageSize, &tr, sizeof(tr));
+
+    const uint64_t off = id * static_cast<uint64_t>(kPageSlotSize);
+    const ssize_t n = io::pwrite(fd_, slot.data(), slot.size(), off);
+    if (n != static_cast<ssize_t>(slot.size())) {
         return Status::Err("page write failed at id " + std::to_string(id));
     }
     return Status::Ok();
@@ -110,6 +168,8 @@ Result<Page*> BufferPool::acquire_locked(PageId id) {
     page->data = zero_page();
     const Status st = store_->read(id, page->data);
     if (!st.ok()) return Result<Page*>::Err(st.error());
+    // page_lsn 不持久化（见 PageTrailer 的说明）：载入页一律从 kNullLsn
+    // 起步，redo 的幂等性由「从 redo_start 升序盲重放 + 等长更新」保证。
 
     Page* raw = page.get();
     pages_[id] = std::move(page);
@@ -157,11 +217,13 @@ Status BufferPool::unpin_page(PageId id) {
 
 Status BufferPool::mark_dirty(PageId id, Lsn lsn) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = pages_.find(id);
-    if (it == pages_.end()) {
-        return Status::Err("mark_dirty: page not pinned: " + std::to_string(id));
-    }
-    mark_dirty_locked(*it->second, lsn);
+    // 不再要求页已被 pin/缓存：DELETE 的 after-image 为空，redo 只标脏、
+    // 不改内容，此时页很可能从未载入。旧实现直接返回「page not pinned」，
+    // 让一条合法的 DELETE 重放失败（恢复直接中止）。走 acquire_locked
+    // 与 apply_bytes 同一套「按需载入」逻辑，容量不足时同样会驱逐干净页。
+    Result<Page*> got = acquire_locked(id);
+    if (!got.ok()) return Status::Err(got.error());
+    mark_dirty_locked(*got.value(), lsn);
     return Status::Ok();
 }
 
@@ -198,9 +260,32 @@ Status BufferPool::apply_bytes(PageId id, uint32_t offset,
 Result<Lsn> BufferPool::page_lsn(PageId id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = pages_.find(id);
-    // 不在缓存 == 尚未载入，其 page_lsn 必为 kNullLsn（page_lsn 不持久化）。
+    // 不在缓存 == 尚未载入，其 page_lsn 必为 kNullLsn（page_lsn 不持久化，
+    // 理由见 PageTrailer）。
     if (it == pages_.end()) return Result<Lsn>::Ok(kNullLsn);
     return Result<Lsn>::Ok(it->second->page_lsn);
+}
+
+Status BufferPool::handle_lsn_rewind() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t dirty = 0;
+    for (auto& kv : pages_) {
+        Page& p = *kv.second;
+        if (p.dirty) {
+            ++dirty;
+            continue;
+        }
+        // 干净页：内容与磁盘一致，其 page_lsn/rec_lsn 已无意义（旧纪元）。
+        p.page_lsn = kNullLsn;
+        p.rec_lsn = kNullLsn;
+    }
+    if (dirty != 0) {
+        return Status::Err(
+            "handle_lsn_rewind: " + std::to_string(dirty) +
+            " dirty page(s) reference the rewound LSN epoch; flush_dirty "
+            "must run before the WAL is truncated (see truncate_wal)");
+    }
+    return Status::Ok();
 }
 
 Result<FlushResult> BufferPool::flush_dirty(WalEngine& wal) {
@@ -218,7 +303,17 @@ Result<FlushResult> BufferPool::flush_dirty(WalEngine& wal) {
     //
     // 重试上限而非死循环：反复有写线程把 page_lsn 推高说明容量或负载已经
     // 不合理，死循环会把它伪装成挂起。超限即报错并保持脏页。
-    constexpr int kMaxAttempts = 8;
+    //
+    // 但**每轮必须缩小待写集合**。旧实现每轮都重写整批页：并发写线程只要
+    // 在「WAL flush → 复核」之间碰到其中一页，整批 must_retry，8 轮后
+    // 直接失败——并发检查点用例实测 checkpoints_failed=1。
+    // 现在每轮只写 `page_lsn <= durable` 的页（它们在 WAL-before-page 约束
+    // 下已经合法可写），把「更新比 WAL 还新」的页留到下一轮。每轮至少
+    // 推进一部分，不会因为个别热点页而让整批永远失败。
+    //
+    // 上限放宽到 64：稳健地覆盖「每页都被写线程反复弄脏」的最坏情况；
+    // 真正无法收敛时仍显式报错，绝不假装成功。
+    constexpr int kMaxAttempts = 64;
 
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         std::vector<PageId> ids;
@@ -251,23 +346,26 @@ Result<FlushResult> BufferPool::flush_dirty(WalEngine& wal) {
 
         std::lock_guard<std::mutex> lock(mutex_);
 
-        // 复核：阶段 1 之后是否有页的 page_lsn 超过了已持久化的 WAL 位置
-        bool must_retry = false;
+        // 复核：阶段 1 之后有的页被并发写到更高的 page_lsn。**只放弃这些
+        // 页，不放弃整批**——它们会在下一轮重新取 needed_wal 后处理。
+        std::vector<PageId> writable;
+        writable.reserve(ids.size());
         for (PageId id : ids) {
             auto it = pages_.find(id);
             if (it == pages_.end()) continue;          // 期间被驱逐
-            if (it->second->page_lsn > durable) {
-                must_retry = true;
-                break;
-            }
+            if (!it->second->dirty) continue;          // 期间被别的 flush 写完
+            if (it->second->page_lsn <= durable) writable.push_back(id);
         }
-        if (must_retry) continue;
+        if (writable.empty()) {
+            // 本轮没有一页可以安全写（全都比 WAL 新）。重新 flush WAL。
+            continue;
+        }
 
-        // 阶段 2a：写页。此时所有待写页都满足 page_lsn <= durable。
+        // 阶段 2a：写页。此时所有写入页都满足 page_lsn <= durable。
         // 复核与整页读在**同一次持锁期间**，而页内容的唯一变更入口
         // apply_bytes 也持同一把锁——因此这里写出的字节必然是复核所对应的
         // 那个完整状态，绝不可能是某次 memcpy 中途的撕裂页。
-        for (PageId id : ids) {
+        for (PageId id : writable) {
             auto it = pages_.find(id);
             if (it == pages_.end()) continue;
             Page& p = *it->second;
@@ -286,19 +384,29 @@ Result<FlushResult> BufferPool::flush_dirty(WalEngine& wal) {
         }
 
         // 阶段 2c：sync 成功，此刻才允许标干净并上报 DPT。
-        for (PageId id : ids) {
+        for (PageId id : writable) {
             auto it = pages_.find(id);
             if (it == pages_.end()) continue;
             Page& p = *it->second;
             if (!p.dirty) continue;
             p.dirty = false;
             if (p.rec_lsn != kNullLsn) {
-                result.rec_lsns[p.id] = p.rec_lsn;
+                // 保持**最早**的 rec_lsn：同一页可能在更早一轮已上报过。
+                // 用 operator[] 覆盖成更新的值会把 DPT 起点往后推，redo 就
+                // 可能漏掉更早的未持久化改动。
+                result.rec_lsns.emplace(p.id, p.rec_lsn);
                 p.rec_lsn = kNullLsn;   // 已上报，勿重复计入 DPT
             }
             ++result.pages_written;
         }
-        return Result<FlushResult>::Ok(std::move(result));
+
+        // 还有页脏着（本轮写盘期间又被弄脏，或 page_lsn > durable）？
+        // 有就继续下一轮；没有就完成。
+        bool any_dirty_left = false;
+        for (const auto& kv : pages_) {
+            if (kv.second->dirty) { any_dirty_left = true; break; }
+        }
+        if (!any_dirty_left) return Result<FlushResult>::Ok(std::move(result));
     }
 
     return Result<FlushResult>::Err(

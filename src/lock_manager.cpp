@@ -29,16 +29,18 @@ Status LockManager::lock(uint64_t txn_id, const LockKey& key, LockMode mode,
     if (have) {
         for (const HeldLock& h : mine->second) {
             if (!h.key.overlaps(key)) continue;
-            if (h.mode == LockMode::kExclusive && mode == LockMode::kExclusive) {
-                return Status::Ok();   // 重入，幂等
-            }
+            // 已持有独占锁：任何请求都是重入（独占覆盖共享与独占）
+            if (h.mode == LockMode::kExclusive) return Status::Ok();
+            // 已持有共享锁、再请求共享：同样是重入。旧实现只认
+            // 「独占→独占」，把一次合法的共享重入（例如同一事务分两次
+            // 更新同一行）报成「shared->exclusive upgrade is not supported」，
+            // 调用方会以为要升级而改代码，实际只是重复加锁。
+            if (mode == LockMode::kShared) continue;   // 检查其余重叠项
             return Status::Err(
                 "lock: txn " + std::to_string(txn_id) +
-                " already holds a " +
-                (h.mode == LockMode::kShared ? "shared" : "exclusive") +
-                " lock overlapping the requested range on page " +
-                std::to_string(key.page) +
-                " — shared->exclusive upgrade is not supported");
+                " holds a shared lock on page " + std::to_string(key.page) +
+                " overlapping the requested range — shared->exclusive "
+                "upgrade is not supported");
         }
     }
 

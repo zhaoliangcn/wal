@@ -32,6 +32,7 @@ option(ENABLE_FAULT_INJECTOR "Enable fault injection points" OFF)
 # 核心库
 add_library(wal
     src/format.cpp
+    src/wal_io.cpp
     src/manifest.cpp
     src/dir_lock.cpp
     src/seg_index.cpp

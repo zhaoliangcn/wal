@@ -30,7 +30,16 @@ static_assert(offsetof(WalRecordHeader, crc32c) == 40,
               "crc32c must be preceded by exactly 40 bytes");
 
 constexpr uint32_t kRecordMagic   = 0x57414C21u;  // "WAL!"
-constexpr uint16_t kFormatVersion = 1;
+// 磁盘格式版本（记录头与段头共用）。
+//
+// 版本 2 = 标准 CRC-32C（单次取反）+ 检查点 v2（ATT 33 字节，含 commit_lsn）。
+// 版本 1 = 旧实现的双重折叠 CRC，与本版本**不兼容**：版本 1 的记录在新代码
+// 上 verify_record 必然失败——这是有意的硬断裂，不是 bug。若要读旧数据，
+// 需要专门的迁移工具重算 CRC / 重写检查点；不要放松读路径去「兼容」两种
+// CRC 口径，那会让真正的位翻转损坏漏检。
+//
+// 读路径拒绝**更高**版本的载体：这是防止旧二进制误读未来格式的一层防御。
+constexpr uint16_t kFormatVersion = 2;
 
 enum class RecordType : uint32_t {
     BEGIN            = 1,
@@ -83,7 +92,13 @@ constexpr uint32_t kBlockMagic   = 0x424C4B48u;  // "BLKH"
 
 // CRC 校验一条记录。
 // 覆盖范围：header 中 crc32c 字段之前的全部字节（offsetof = 40）+ body，
-// 排除 crc32c 自身与 padding，避免自指。
+// 排除 crc32c 自身与 padding，避免自指。算法固定为标准 CRC-32C。
 bool verify_record(const WalRecordHeader& header, const std::byte* body);
+
+// 计算记录 CRC（不含 crc32c 字段自身），标准 CRC-32C。
+uint32_t record_crc(const WalRecordHeader& header, const std::byte* body);
+
+// 段头 CRC（覆盖 offsetof(SegmentHeader, crc32c) 之前的 24 字节）。
+uint32_t segment_header_crc(const SegmentHeader& header);
 
 }  // namespace wal

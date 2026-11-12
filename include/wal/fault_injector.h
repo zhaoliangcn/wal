@@ -21,6 +21,18 @@ public:
     // 查询某点是否已预埋（测试断言用）
     static bool is_armed(const std::string& name);
 
+    // ---- 非致命 sync 失败注入 ------------------------------------------
+    //
+    // 与 FAULT_POINT 的 fail-stop 语义不同：让 SegmentManager::sync 返回
+    // Err 但**不杀死写线程**——写线程按真实的「fsync 失败」路径上报错误
+    // 并继续运行。专门用于闭环验证「flush 失败 → 事务停在 pending 状态 →
+    // 重试只重 flush 不重 append」；FAULT_POINT 触发即抛异常终止写线程，
+    // 重试永远失败，测不了成功侧。
+    static void fail_syncs();      // 开始：后续 sync 持续失败
+    static void disarm_syncs();    // 停止
+    // SegmentManager::sync 在加锁后调用；返回 true 表示本次 sync 应失败。
+    static bool consume_sync_failure();
+
     struct FaultTriggered : std::runtime_error {
         FaultTriggered(const std::string& name, const char* file, int line)
             : std::runtime_error("FAULT_POINT triggered: " + name + " at " +

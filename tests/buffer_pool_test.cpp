@@ -3,6 +3,7 @@
 // 重点是 WAL-before-page 与 recLSN（DPT 的来源）。这两条若不成立，
 // 恢复要么丢数据要么跳过未刷的页——都是静默的数据损坏。
 #include <cstdio>
+#include <fstream>
 #include <cstring>
 #include <filesystem>
 #include <memory>
@@ -416,6 +417,83 @@ void test_new_page_read(const std::string& base) {
     std::filesystem::remove(data_path, ec);
 }
 
+
+// B8: 页内容跨重开持久（FilePageStore 槽位布局的端到端 sanity）
+void test_page_content_persisted_across_reopen(const std::string& base) {
+    const std::string data_path = base + "/lsn_persist.dat";
+    std::error_code ec;
+    std::filesystem::remove(data_path, ec);
+    {
+        FilePageStore store(data_path);
+        std::vector<std::byte> img(kPageSize, std::byte{0});
+        std::memcpy(img.data(), "marker", 6);
+        CHECK(store.write(7, img).ok());
+        CHECK(store.sync().ok());
+    }
+    {
+        FilePageStore store(data_path);   // 重新打开（模拟重启）
+        std::vector<std::byte> out;
+        CHECK(store.read(7, out).ok());
+        CHECK_MSG(out.size() == kPageSize, "应返回整页");
+        CHECK_MSG(std::memcmp(out.data(), "marker", 6) == 0,
+                  "页内容必须原样读回（尾块被剥掉）");
+        // 未写过的页仍然是「新页」语义
+        std::vector<std::byte> fresh;
+        CHECK(store.read(8, fresh).ok());
+        bool all_zero = true;
+        for (auto b : fresh) {
+            if (b != std::byte{0}) { all_zero = false; break; }
+        }
+        CHECK_MSG(all_zero, "未写页应全零");
+    }
+    std::filesystem::remove(data_path, ec);
+}
+
+// B9: 撕裂页 / 位翻转必须显式报错，不得静默补零（L8 回归）
+//
+// 旧实现短读补零：崩溃在 4KB 页写中途会得到「半新半旧」的页且无任何
+// 告警——已提交数据从此不可见。现在页尾块带 CRC，损坏的槽位读取即报错。
+void test_corrupt_page_detected(const std::string& base) {
+    const std::string data_path = base + "/corrupt.dat";
+    const std::string dir = base;
+    std::error_code ec;
+    std::filesystem::remove(data_path, ec);
+
+    {
+        FilePageStore store(data_path);
+        std::vector<std::byte> img(kPageSize, std::byte{0});
+        std::memcpy(img.data(), "payload", 7);
+        CHECK(store.write(3, img).ok());
+        CHECK(store.sync().ok());
+    }
+    // 在页数据中间翻转一个字节（模拟撕裂写 / 位翻转）
+    {
+        std::fstream f(data_path, std::ios::binary | std::ios::in |
+                                      std::ios::out);
+        CHECK(f.is_open());
+        f.seekp(static_cast<std::streamoff>(3) *
+                    static_cast<std::streamoff>(kPageSlotSize) + 100);
+        char c = 0;
+        f.get(c);
+        f.seekp(-1, std::ios::cur);
+        f.put(static_cast<char>(c ^ 0xFF));
+        CHECK(f.good());
+    }
+    {
+        FilePageStore store(data_path);
+        std::vector<std::byte> out;
+        const Status st = store.read(3, out);
+        CHECK_MSG(!st.ok(), "校验不过的页必须报错，不得静默补零");
+        CHECK_MSG(st.ok() || st.error().find("corrupt") != std::string::npos,
+                  "错误信息应指明页损坏");
+        // 其余页不受影响
+        std::vector<std::byte> other;
+        CHECK(store.read(9, other).ok());
+        CHECK_MSG(other.size() == kPageSize, "未写页仍应可读（新页语义）");
+    }
+    std::filesystem::remove(data_path, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -437,6 +515,9 @@ int main() {
         {"page_persistence", test_page_persistence},
         {"unopened_engine_accessors", test_unopened_engine_accessors},
         {"new_page_read", test_new_page_read},
+        {"page_content_persisted_across_reopen",
+         test_page_content_persisted_across_reopen},
+        {"corrupt_page_detected", test_corrupt_page_detected},
     };
     for (const Case& c : cases) {
         std::printf("  %-36s ", c.name);

@@ -78,6 +78,17 @@ public:
     // （日志只追加，last_lsn 不该回退）。
     void touch(uint64_t txn_id, Lsn last_lsn);
 
+    // 把事务标记为终态（kCommitted / kAborted），并记录终态记录的 LSN。
+    //
+    // 与 `remove()` 不同：它保留条目。用途是「终态记录已 append、但还没
+    // 确认持久化」的窗口——此时从 ATT 里直接摘掉是危险的（COMMIT 可能
+    // 最终没落盘，恢复就再也不会 Undo 它）。标记成终态则让后续检查点把它
+    // 排除在 Undo 之外，同时保留「它曾经存在」这一事实。
+    //
+    // 调用方应在 append_gate 内调用，保证快照看不到「日志已写、状态未更新」。
+    void finish(uint64_t txn_id, TxnStatus status, Lsn commit_lsn,
+                Lsn last_lsn);
+
     // 注销（commit / abort / 析构 / 引擎关闭）。幂等。
     void remove(uint64_t txn_id);
 
@@ -101,6 +112,13 @@ public:
     // Analysis 覆盖。真正的保证是：**任何在快照时已在运行的事务，其 BEGIN
     // 一定早于 CHECKPOINT_BEGIN**，因此必须出现在快照里，否则恢复会漏掉它。
     std::map<uint64_t, TxnState> snapshot() const;
+
+    // 与 snapshot() 相同，但**不获取 append_gate**：调用方必须已经持有
+    // append_gate 的独占锁（例如 create_checkpoint 在同一个临界区里同时
+    // 采集 ATT 与 DPT）。若在已持有独占锁时再调用 snapshot()，同一线程会
+    // 对 std::shared_mutex 重复加锁（未定义/死锁）。内部仍取 mutex_，
+    // 所以与并发的 add/touch/finish 是安全的。
+    std::map<uint64_t, TxnState> snapshot_locked() const;
 
 private:
     // 采集点与「append + 更新本表」互斥。顺序恒为 gate_ → mutex_。

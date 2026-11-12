@@ -59,45 +59,27 @@ static void clean_dir(const std::string& dir) {
     CHECK_MSG(!ec, ("无法清理测试目录 " + dir + "：可能有上一轮残留或句柄未释放").c_str());
 }
 
-// 持久化 page store：跨重启测试需要真的读回
+// 持久化 page store：跨重启测试需要真的读回。
+// 直接复用 FilePageStore——页文件格式（槽位 + 尾块 + CRC）只有一份实现，
+// 测试里不再维护第二份。
 class FileStore : public PageStore {
 public:
-    explicit FileStore(std::string p) : path(std::move(p)) {}
-    // 必须关 fd。原来是 `= default`，每个用例都泄漏一个 pages.dat 句柄：
-    // 进程存续期间该文件永远删不掉，而清理失败一直被 error_code 静默吞掉。
-    ~FileStore() override {
-        if (fd_ >= 0) {
-            io::close(fd_);
-            fd_ = -1;
-        }
-    }
-    Status open() {
-        fd_ = io::open_rw(path.c_str());
-        return fd_ >= 0 ? Status::Ok() : Status::Err("open " + path);
-    }
+    // FilePageStore 构造即打开。保留 open() 是为了不改动调用方
+    // 「显式 open + 硬断言」的写法；重复打开同一文件会被 DirLock 之外的
+    // fd 叠加持有，这里转发给已打开的实现即可。
+    explicit FileStore(std::string p) : store_(std::move(p)) {}
+    ~FileStore() override = default;
+    Status open() { return Status::Ok(); }
     Status read(PageId id, std::vector<std::byte>& out) override {
-        out = std::vector<std::byte>(kPageSize, std::byte{0});
-        const uint64_t off = id * static_cast<uint64_t>(kPageSize);
-        const ssize_t n = io::pread(fd_, out.data(), kPageSize, off);
-        if (n < 0) return Status::Err("read failed");
-        return Status::Ok();
+        return store_.read(id, out);
     }
     Status write(PageId id, const std::vector<std::byte>& data) override {
-        const uint64_t off = id * static_cast<uint64_t>(kPageSize);
-        const ssize_t n = io::pwrite(fd_, data.data(), data.size(), off);
-        if (n != static_cast<ssize_t>(data.size())) {
-            return Status::Err("write failed");
-        }
-        return Status::Ok();
+        return store_.write(id, data);
     }
-    Status sync() override {
-        return io::fsync(fd_) == 0 ? Status::Ok() : Status::Err("fsync failed");
-    }
-    int fd() const { return fd_; }
+    Status sync() override { return store_.sync(); }
 
 private:
-    std::string path;
-    int fd_{-1};
+    FilePageStore store_;
 };
 
 // 人为放慢的 PageStore：write 每次 20ms，用来验证「异步检查点不阻塞调用方」
@@ -480,6 +462,181 @@ void test_corrupt_checkpoint_reports_error(const std::string& base) {
 }
 
 // C8: 截断水位 —— 取检查点 redo 起点与活跃事务 first_lsn 的最小值
+
+// C12: 清库防线——kNullLsn/0 的截断必须在每一层被拒绝（S5 回归）
+//
+// compute_truncate_lsn 曾经在空 DPT 时返回 0，truncate(0) 会把整份 WAL
+// （含唯一可用的检查点）删光。这是已运行证实的清库路径，现在由
+// WalEngine::truncate 与 SegmentManager::truncate 双层拒绝。
+void test_truncate_rejects_null_lsn(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_trunc_null";
+    std::error_code ec;
+    clean_dir(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    // 先放几条记录进去，确保「拒绝」不是因为目录本来就空
+    auto u = wal.append(RecordType::UPDATE, 1, kNullLsn,
+                        encode_data_change(ch(1, 0, "aaaa", "bbbb")));
+    CHECK(u.ok());
+    CHECK(wal.flush(u.value()).ok());
+
+    const Status st = wal.truncate(kNullLsn);
+    CHECK_MSG(!st.ok(), "WalEngine::truncate 必须拒绝 kNullLsn");
+    CHECK_MSG(wal.next_lsn() > 1, "被拒绝的截断不得删任何记录");
+
+    // 最低层同样拒绝：绕过门面直接使用 SegmentManager 的调用方
+    // （retention / shipper / 管理工具）也受保护——checkpoint.cpp 里
+    // 「SegmentManager::truncate 会显式拒绝 kNullLsn」的注释指的就是这道
+    // 防线。用独立目录避免与上面已打开引擎的目录锁冲突。
+    const std::string seg_dir = base + "/ckpt_trunc_null_seg";
+    clean_dir(seg_dir);
+    SegmentManager sm(seg_dir, 0);
+    CHECK(sm.open().ok());
+    WalRecord rec = WalRecord::Make(RecordType::UPDATE, 1, 1, kNullLsn, {});
+    CHECK(sm.append(rec).ok());
+    CHECK(sm.sync().ok());
+    const Status low = sm.truncate(kNullLsn);
+    CHECK_MSG(!low.ok(), "SegmentManager::truncate 必须拒绝 kNullLsn");
+}
+
+// C13: find_last_checkpoint 必须跳过损坏的检查点，保留更早的完整检查点
+//（M3 回归：旧实现遇到第一条损坏的 CHECKPOINT_END 就整体失败）
+void test_find_last_checkpoint_skips_corrupt(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_skip_corrupt";
+    std::error_code ec;
+    clean_dir(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    // 一个完整检查点（begin_lsn=1 占位语义即可）
+    CheckpointData good;
+    good.begin_lsn = 1;
+    good.dpt[3] = 2;
+    std::vector<std::byte> body1;
+    {
+        const auto b = encode_checkpoint(good);
+        CHECK(b.ok());
+        body1 = b.value();
+    }
+    auto e1 = wal.append(RecordType::CHECKPOINT_END, 0, kNullLsn, body1);
+    CHECK(e1.ok());
+    CHECK(wal.flush(e1.value()).ok());
+
+    // 一条**记录 CRC 合法但 body 解不开**的检查点（绕过读路径 CRC，
+    // 直接命中 decode 失败分支）
+    std::vector<std::byte> junk(30, std::byte{0xAB});
+    auto e2 = wal.append(RecordType::CHECKPOINT_END, 0, kNullLsn, junk);
+    CHECK(e2.ok());
+    CHECK(wal.flush(e2.value()).ok());
+
+    bool has_ckpt = false;
+    const Result<CheckpointData> ck =
+        find_last_checkpoint(wal, wal.next_lsn(), &has_ckpt);
+    CHECK_MSG(ck.ok(), "更早的完整检查点仍是合法候选，不得整体失败");
+    CHECK_MSG(has_ckpt, "应找到检查点");
+    CHECK_MSG(ck.ok() && ck.value().begin_lsn == 1,
+              "应返回最早那条完整检查点，而不是被损坏条目顶掉");
+}
+
+
+// C14: LSN 空间回绕后页缓存元数据必须同步清理（truncate_wal 回归）
+//
+// 截断把分配器重置到 file_end+1，页缓存里遗留的 page_lsn 属于旧纪元。
+// 不清理的话：下一次 flush_dirty 会去等「durable >= 旧 page_lsn」——
+// 新纪元要写很多条记录才够得到，单条更新的测试会直接挂死。
+void test_truncate_wal_rewinds_page_meta(const std::string& base) {
+    const std::string wal_dir = base + "/ckpt_trunc_rewind";
+    std::error_code ec;
+    clean_dir(wal_dir);
+    Lsn stale_lsn = kNullLsn;
+    {
+        WalEngine wal({wal_dir});
+        CHECK(wal.open().ok());
+        auto store =
+            std::unique_ptr<FileStore>(new FileStore(wal_dir + "/p.dat"));
+        CHECK(store->open().ok());
+        BufferPool pool(std::move(store), BufferPoolOptions{16});
+
+        // 检查点先行：尾部截断必须保留它，重开恢复才有起点
+        const auto ck = create_checkpoint(wal, pool);
+        CHECK(ck.ok());
+        const Lsn ck_end = ck.value();
+
+        // 检查点之后提交多个事务，把页的 page_lsn 推到高位（旧纪元）
+        for (int i = 0; i < 50; ++i) {
+            Transaction txn(wal, pool, 900 + static_cast<uint64_t>(i));
+            CHECK(txn.begin().ok());
+            CHECK(txn.update(static_cast<PageId>(1 + i), 0, "aaaa", 4,
+                             "bbbb").ok());
+            CHECK(txn.commit().ok());
+        }
+        CHECK(pool.flush_dirty(wal).ok());
+        {
+            const Result<Page*> p = pool.fetch_page(50);
+            CHECK(p.ok());
+            CHECK_MSG(p.value()->page_lsn != kNullLsn,
+                      "page_lsn 应已带上旧纪元的高位值");
+            stale_lsn = p.value()->page_lsn;
+            CHECK(pool.unpin_page(50).ok());
+        }
+        CHECK_MSG(stale_lsn > ck_end, "测试前提：page_lsn 高于检查点");
+
+        // 尾部截断：砍掉检查点之后的**大部分**记录（保留检查点自身与
+        // 第一条提交，让恢复仍有确定内容）。截断后分配器回绕，
+        // next_lsn 远低于旧纪元的 page_lsn——过度等待的根源。
+        const Lsn trunc_at = ck_end + 2;
+        const Status st = truncate_wal(wal, pool, trunc_at);
+        CHECK_MSG(st.ok(), ("truncate_wal 应成功: " +
+                            (st.ok() ? std::string() : st.error())).c_str());
+        CHECK_MSG(wal.next_lsn() < stale_lsn,
+                  "LSN 空间应已回绕到旧纪元 page_lsn 之下");
+
+        // 回绕后的页更新 + flush_dirty 必须立即完成，不得去等旧纪元水位
+        {
+            Transaction txn(wal, pool, 901);
+            CHECK(txn.begin().ok());
+            CHECK(txn.update(1, 0, "bbbb", 4, "cccc").ok());
+            CHECK(txn.commit().ok());
+            const auto fr = pool.flush_dirty(wal);
+            CHECK_MSG(fr.ok(), ("回绕后的 flush_dirty 应成功: " +
+                                (fr.ok() ? std::string() : fr.error())).c_str());
+        }
+
+        // 脏页存在时 handle_lsn_rewind 必须拒绝（WAL-before-page 依据不可清）
+        {
+            Transaction txn(wal, pool, 902);
+            CHECK(txn.begin().ok());
+            CHECK(txn.update(2, 0, "dddd", 4, "eeee").ok());
+            const Status rw = pool.handle_lsn_rewind();
+            CHECK_MSG(!rw.ok(), "有脏页时 handle_lsn_rewind 必须报错");
+            CHECK(txn.abort().ok());
+        }
+
+        CHECK(pool.flush_dirty(wal).ok());
+    }
+
+    // 重开恢复：检查点已保留，日志链完整，最后一次提交的值在页上
+    {
+        WalEngine wal2({wal_dir});
+        CHECK(wal2.open().ok());
+        auto store2 =
+            std::unique_ptr<FileStore>(new FileStore(wal_dir + "/p.dat"));
+        CHECK(store2->open().ok());
+        BufferPool pool2(std::move(store2), BufferPoolOptions{16});
+        const auto rep = recover(wal2, pool2);
+        CHECK_MSG(rep.ok(), ("回绕后恢复应成功: " +
+                             (rep.ok() ? std::string() : rep.error())).c_str());
+        const Result<Page*> p = pool2.fetch_page(1);
+        CHECK(p.ok());
+        CHECK_MSG(std::string(
+                      reinterpret_cast<const char*>(p.value()->data.data()),
+                      4) == "cccc",
+                  "最后一次提交的值应保留");
+        CHECK(pool2.unpin_page(1).ok());
+    }
+}
+
 void test_truncate_lsn(const std::string& base) {
     const std::string wal_dir = base + "/ckpt_trunc";
     std::error_code ec;
@@ -1022,7 +1179,11 @@ void test_att_captured_after_checkpoint_begin(const std::string& base) {
                 const auto m = w.append(RecordType::NOP, 0, kNullLsn, {});
                 CHECK(m.ok());
                 provider_marker = m.ok() ? m.value() : kNullLsn;
-                return w.txn_registry().snapshot();
+                // create_checkpoint 现在在 append_gate 的**独占区**内调用
+                // provider（ATT 与 DPT 必须来自同一时间点）。此时再调
+                // snapshot() 会对同一把 shared_mutex 重复加锁而死锁；
+                // 改用 snapshot_locked()——语义相同，只是由调用方持闸门。
+                return w.txn_registry().snapshot_locked();
             });
         CHECK(ck.ok());
 
@@ -1650,6 +1811,11 @@ int main(int argc, char** argv) {
         {"true_crash_restart", test_true_crash_restart},
         {"no_checkpoint", test_no_checkpoint},
         {"corrupt_checkpoint_reports_error", test_corrupt_checkpoint_reports_error},
+        {"truncate_rejects_null_lsn", test_truncate_rejects_null_lsn},
+        {"truncate_wal_rewinds_page_meta",
+         test_truncate_wal_rewinds_page_meta},
+        {"find_last_checkpoint_skips_corrupt",
+         test_find_last_checkpoint_skips_corrupt},
         {"truncate_lsn", test_truncate_lsn},
         {"crash_before_begin", test_crash_before_begin},
         {"checkpoint_records_running_txn", test_checkpoint_records_running_txn},

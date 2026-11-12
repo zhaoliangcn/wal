@@ -8,7 +8,6 @@
 #include <filesystem>
 #include <vector>
 
-#include "wal/crc32c.h"
 #include "wal/fault_injector.h"
 #include "wal/manifest.h"
 #include "wal/wal_io.h"
@@ -119,7 +118,17 @@ Status SegmentManager::open() {
         if (ec) break;
         const std::string name = entry.path().filename().string();
         if (name.size() == 20 && name.compare(16, 4, ".wal") == 0) {
-            seg_nos.push_back(std::strtoull(name.c_str(), nullptr, 10));
+            // 只接受 16 位十进制段号。旧实现的 strtoull 对非数字文件名
+            //（如 "abcdefghijklmnop.wal"）返回 0，等于把任意垃圾文件当成
+            // 段 0；后续 open 会按段 0 去重写/截断它。显式解析并校验。
+            uint64_t seg_no = 0;
+            bool all_digits = true;
+            for (int i = 0; i < 16; ++i) {
+                const char c = name[static_cast<size_t>(i)];
+                if (c < '0' || c > '9') { all_digits = false; break; }
+                seg_no = seg_no * 10 + static_cast<uint64_t>(c - '0');
+            }
+            if (all_digits) seg_nos.push_back(seg_no);
         }
     }
     std::sort(seg_nos.begin(), seg_nos.end());
@@ -248,21 +257,42 @@ Status SegmentManager::open() {
 // truncate/discard_before 就把 WAL 永久锁死（详见测试
 // test_truncate_to_first_segment_reopen / test_reclaim_to_current_reopen）。
 // 写成只有头的空清单后，manifest_load 返回「不可用」→ 回退全量扫描，安全。
-void SegmentManager::rewrite_manifest_locked() {
-    std::vector<ManifestEntry> entries;
-    if (segments_.size() >= 2) entries.reserve(segments_.size() - 1);
-    for (size_t i = 0; i + 1 < segments_.size(); ++i) {
-        ManifestEntry me;
-        me.seg_no = segments_[i].seg_no;
-        me.first_lsn = segments_[i].first_lsn;
-        me.last_lsn = segments_[i].last_lsn;
-        me.valid_bytes = segments_[i].valid_bytes;
-        entries.push_back(me);
-    }
+Status SegmentManager::write_manifest_entries_locked(
+    const std::vector<ManifestEntry>& entries) {
     std::string merr;
     if (!manifest_rewrite(dir_ + "/" + manifest_filename(), entries, &merr)) {
+        // 清单写失败绝不能只是「记一笔」然后继续删段。调用方（truncate /
+        // discard_before）必须在这里中止，保持 fd 与 segments_ 原样——
+        // 否则磁盘上会出现「清单不完整 + 文件已被删」的组合，下次 open
+        // 要么拒绝启动（清单说有的段不存在），要么静默少读一段历史。
         manifest_broken_ = true;
+        return Status::Err("manifest rewrite failed: " + merr +
+                           " (refusing to delete any segment file)");
     }
+    return Status::Ok();
+}
+
+// 取 segs[from, from+count) 的清单条目（清单只覆盖已关闭段，即除最后一段外
+// 的所有保留段）。必须在**裁剪 segments_ 之前**调用——这正是「先写清单、
+// 后删文件」的关键：清单描述的是裁剪后的目标状态。
+static std::vector<ManifestEntry> manifest_entries_range(
+    const std::vector<SegmentInfo>& segs, size_t from, size_t count) {
+    std::vector<ManifestEntry> entries;
+    if (count >= 2) entries.reserve(count - 1);
+    for (size_t i = from; i + 1 < from + count; ++i) {
+        ManifestEntry me;
+        me.seg_no = segs[i].seg_no;
+        me.first_lsn = segs[i].first_lsn;
+        me.last_lsn = segs[i].last_lsn;
+        me.valid_bytes = segs[i].valid_bytes;
+        entries.push_back(me);
+    }
+    return entries;
+}
+
+void SegmentManager::rewrite_manifest_locked() {
+    (void)write_manifest_entries_locked(
+        manifest_entries_range(segments_, 0, segments_.size()));
 }
 
 
@@ -307,9 +337,18 @@ const int rfd = io::open_rd(path.c_str());
         res.error = "segment header invalid: " + path;
         return res;
     }
+    // 版本检查：拒绝任何高于当前格式版本的段。当前只有格式 1，全仓库统一
+    // 标准 CRC-32C；这一层检查只拦截未来格式，不参与算法选择。version 字段
+    // 本身被 CRC 覆盖，篡改版本号会先被 CRC 检出。
+    if (hdr.version > kFormatVersion) {
+        io::close(rfd);
+        res.error = "unsupported segment format version " +
+                    std::to_string(hdr.version) + " (this build supports <= " +
+                    std::to_string(kFormatVersion) + "): " + path;
+        return res;
+    }
     // 段头 CRC 校验：段头位翻转不能再被静默忽略
-    if ((crc32c(&hdr, offsetof(SegmentHeader, crc32c)) ^ 0xFFFFFFFFu) !=
-        hdr.crc32c) {
+    if (segment_header_crc(hdr) != hdr.crc32c) {
         io::close(rfd);
         res.error = "segment header CRC mismatch: " + path;
         return res;
@@ -454,9 +493,22 @@ Status SegmentManager::roll_to_locked(uint64_t seg_no) {
         hdr.version = kFormatVersion;
         hdr.segment_no = seg_no;
         hdr.start_lsn = kNullLsn;  // 首条记录写入后回填
-        hdr.crc32c =
-            crc32c(&hdr, offsetof(SegmentHeader, crc32c)) ^ 0xFFFFFFFFu;
-        if (::write(fd_, &hdr, sizeof(hdr)) != sizeof(hdr)) {
+        // 段头 CRC 用标准 CRC-32C
+        hdr.crc32c = segment_header_crc(hdr);
+        // 段头必须写在 offset 0，且文件长度恰好是 kSegHdrSize。
+        //
+        // 旧代码是 `::write(fd_, &hdr, sizeof(hdr))`，依赖 fd 当前偏移为 0。
+        // 但新建分支之前调用过 `io::file_size(fd_)`，而旧实现把 fd 留在了
+        // EOF——于是段头被写到文件末尾，offset 0 处仍是零字节。下次 open()
+        // 读到 magic=0，报「segment header invalid」，把刚滚动的 WAL 判成损坏
+        //（已运行证实 T1）。用 pwrite 显式指定偏移，并先定长，彻底摆脱对
+        // 当前偏移（以及 file_size 实现细节）的依赖。
+        if (io::truncate(fd_, kSegHdrSize) != 0) {
+            return io_err("resize new segment to header size failed",
+                          current_path_);
+        }
+        if (io::pwrite(fd_, &hdr, sizeof(hdr), 0) !=
+            static_cast<ssize_t>(sizeof(hdr))) {
             return io_err("write segment header failed", current_path_);
         }
         // 崩溃点：段头已写入但未 fsync。文件短于段头 ⇒ 恢复按空段处理；
@@ -464,6 +516,17 @@ Status SegmentManager::roll_to_locked(uint64_t seg_no) {
         FAULT_POINT("wal_roll_after_header_before_fsync");
         if (io::fsync(fd_) != 0) {
             return io_err("fsync segment header failed", current_path_);
+        }
+        // 目录项持久化：段头内容 fsync 只保证「文件里有正确字节」，不保证
+        // 「这个文件名存在于目录里」。崩溃后目录项丢失时，该段等于从未出现，
+        // 恢复会看到段号缺口并拒绝启动。Windows 上返回 kUnsupported（平台
+        // 无法做到），不是失败，也不假装已持久化 —— 见 wal_io.h。
+        std::string derr;
+        const io::DirSyncResult ds = io::fsync_dir(dir_, &derr);
+        if (ds == io::DirSyncResult::kFailed) {
+            return io_err("directory fsync failed after creating segment: " +
+                              derr,
+                          current_path_);
         }
         write_off_ = kSegHdrSize;
         file_end_lsn_ = kNullLsn;
@@ -535,7 +598,8 @@ Status SegmentManager::patch_segment_start_lsn(Lsn lsn) {
         return io_err("pread segment header failed", current_path_);
     }
     hdr.start_lsn = lsn;
-    hdr.crc32c = crc32c(&hdr, offsetof(SegmentHeader, crc32c)) ^ 0xFFFFFFFFu;
+    // 回填后重算段头 CRC（覆盖 start_lsn，算法仍是标准 CRC-32C）
+    hdr.crc32c = segment_header_crc(hdr);
     if (io::pwrite(fd_, &hdr, sizeof(hdr), 0) != sizeof(hdr)) {
         return io_err("pwrite segment header failed", current_path_);
     }
@@ -608,6 +672,11 @@ Status SegmentManager::append(const WalRecord& rec) {
 Status SegmentManager::sync() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (fd_ < 0) return Status::Err("segment manager not open");
+    // 测试注入的**非致命** sync 失败（见 fault_injector.h）：走与真实
+    // fsync 失败完全相同的上报路径，但写线程保持存活。
+    if (FaultInjector::consume_sync_failure()) {
+        return Status::Err("fsync failed (injected): " + current_path_);
+    }
     if (io::fsync(fd_) != 0) return io_err("fsync failed", current_path_);
     // 崩溃点：fsync 已完成（提交应被恢复认定）
     FAULT_POINT("wal_after_fsync");
@@ -617,7 +686,19 @@ Status SegmentManager::sync() {
 Result<std::vector<WalRecord>> SegmentManager::read_range(Lsn start,
                                                           Lsn end) const {
     std::vector<WalRecord> out;
-    if (start >= end) return Result<std::vector<WalRecord>>::Ok(std::move(out));
+    const Result<size_t> n =
+        read_range_stream(start, end, [&out](const WalRecord& rec) {
+            out.push_back(rec);
+            return Status::Ok();
+        });
+    if (!n.ok()) return Result<std::vector<WalRecord>>::Err(n.error());
+    return Result<std::vector<WalRecord>>::Ok(std::move(out));
+}
+
+Result<size_t> SegmentManager::read_range_stream(
+    Lsn start, Lsn end, const RecordSink& sink) const {
+    size_t count = 0;
+    if (start >= end) return Result<size_t>::Ok(count);
 
     // 1. 锁内取段目录快照 + 当前段索引起点，然后释放锁做 I/O
 std::vector<SegmentInfo> dir;
@@ -671,7 +752,7 @@ std::vector<SegmentInfo> dir;
         }
     }
     if (dir.empty()) {
-        return Result<std::vector<WalRecord>>::Err(
+        return Result<size_t>::Err(
             "empty segment directory; call open() first");
     }
 
@@ -686,8 +767,15 @@ std::vector<SegmentInfo> dir;
         const int rfd = io::open_rd(path.c_str());
         if (rfd < 0) {
             // 段丢失是真实的数据缺失，绝不静默跳过（否则恢复拿到残缺日志）
-            return Result<std::vector<WalRecord>>::Err("segment missing: " + path);
+            return Result<size_t>::Err("segment missing: " + path);
         }
+        // RAII 关闭：本函数有 6 条中途 return（truncated / magic / CRC ...），
+        // 旧实现每条都直接 return，漏关 rfd。恢复反复读同一批段会耗尽句柄，
+        // Windows 上残留句柄还会挡住保留策略的删除。
+        struct FdGuard {
+            int fd;
+            ~FdGuard() { if (fd >= 0) io::close(fd); }
+        } fd_guard{rfd};
         const uint64_t fsize = static_cast<uint64_t>(io::file_size(rfd));
 
         const bool is_last = (info.seg_no == cur_seg_snap);
@@ -711,6 +799,20 @@ uint64_t off = kSegHdrSize;
         used_hist_index = true;
     }
     if (used_hist_index) {
+        // 索引是缓存，不能拿它赌正确性。索引项记录的是「某条记录的起始
+        // 偏移」，但边车可能因外部截断/替换而过期；若那里已不是记录头
+        //（magic 不符），直接退回段首全扫，并把这次记为 miss。
+        // 旧实现只把偏移夹到 [kSegHdrSize, valid_bytes)，仍可能落在记录中间，
+        // 于是把「用错索引」报成「record magic mismatch」——看起来像数据损坏。
+        WalRecordHeader probe{};
+        if (io::pread(rfd, &probe, sizeof(probe), off) !=
+                static_cast<ssize_t>(sizeof(probe)) ||
+            probe.magic != kRecordMagic) {
+            off = kSegHdrSize;
+            used_hist_index = false;
+        }
+    }
+    if (used_hist_index) {
         hist_index_hits_.fetch_add(1, std::memory_order_relaxed);
     } else if (!is_last) {
         hist_index_misses_.fetch_add(1, std::memory_order_relaxed);
@@ -725,12 +827,12 @@ uint64_t off = kSegHdrSize;
             WalRecordHeader rh{};
             if (io::pread(rfd, &rh, sizeof(rh), off) != sizeof(rh)) {
                 if (is_last) break;  // 尾部头不完整 → 合法 torn write
-                return Result<std::vector<WalRecord>>::Err(
+                return Result<size_t>::Err(
                     io_err_str("record header truncated", path));
             }
             if (rh.magic != kRecordMagic) {
                 if (is_last && off + sizeof(WalRecordHeader) >= fsize) break;
-                return Result<std::vector<WalRecord>>::Err(
+                return Result<size_t>::Err(
                     io_err_str("record magic mismatch at offset " +
                                    offset_str(off),
                                path));
@@ -738,7 +840,7 @@ uint64_t off = kSegHdrSize;
             const uint64_t total = sizeof(WalRecordHeader) + rh.length;
             if (off + total > fsize) {
                 if (is_last) break;  // 尾部记录不完整 → 合法 torn write
-                return Result<std::vector<WalRecord>>::Err(
+                return Result<size_t>::Err(
                     io_err_str("record truncated at offset " + offset_str(off),
                                path));
             }
@@ -751,7 +853,7 @@ uint64_t off = kSegHdrSize;
                               off + sizeof(WalRecordHeader)) !=
                     static_cast<ssize_t>(rh.length)) {
                     if (is_last) break;
-                    return Result<std::vector<WalRecord>>::Err(
+                    return Result<size_t>::Err(
                         io_err_str("record body truncated at offset " +
                                        offset_str(off),
                                    path));
@@ -760,7 +862,7 @@ uint64_t off = kSegHdrSize;
             if (!verify_record(rec.header,
                                rec.body.empty() ? nullptr : rec.body.data())) {
                 if (is_last && off + total >= fsize) break;  // 合法 torn write
-                return Result<std::vector<WalRecord>>::Err(
+                return Result<size_t>::Err(
                     io_err_str("CRC mismatch at offset " + offset_str(off) +
                                    " (lsn=" + std::to_string(rh.lsn) + ")",
                                path));
@@ -769,14 +871,17 @@ uint64_t off = kSegHdrSize;
             // 索引起点可能落在 start 之前，但至多偏差 kIndexStride 条，
             // 循环顶部的 LSN 过滤保证结果集精确
             if (rec.header.lsn >= start && rec.header.lsn < end) {
-                out.push_back(std::move(rec));
+                const Status sink_st = sink(rec);
+                if (!sink_st.ok()) return Result<size_t>::Err(sink_st.error());
+                ++count;
             }
             if (rec.header.lsn >= end) break;  // 文件内 LSN 有序，可提前退出
             off += total;
         }
         io::close(rfd);
+        fd_guard.fd = -1;   // 正常路径显式关闭，避免重复 close
     }
-    return Result<std::vector<WalRecord>>::Ok(std::move(out));
+    return Result<size_t>::Ok(count);
 }
 
 // 把当前段的内存索引写成边车。调用方须持有 mutex_。
@@ -883,6 +988,17 @@ Result<size_t> SegmentManager::discard_before(Lsn lsn) {
     }
     if (keep_from == 0) return Result<size_t>::Ok(0);
 
+    // **先重写清单，再动任何文件。** 清单描述裁剪后的目标状态；写失败时
+    // 必须原样返回：fd 仍打开、segments_ 未裁剪、文件未删除。旧实现是
+    // 「先关 fd、裁目录、调 void rewrite_manifest_locked()（失败只置
+    // manifest_broken_）、再删文件」——清单写失败后照样删段，磁盘上就留下
+    // 「清单还列着已删段」或「清单缺段」的不一致，下次 open 拒绝启动。
+    const Status mw = write_manifest_entries_locked(manifest_entries_range(
+        segments_, keep_from, segments_.size() - keep_from));
+    if (!mw.ok()) {
+        return Result<size_t>::Err(mw.error());
+    }
+
     // 关闭 fd：待删的段里可能包含当前段之外、仍被清单引用的文件。
     // 关掉之后删除才不会被占用句柄挡住（Windows）。
     io::fsync(fd_);
@@ -898,10 +1014,9 @@ Result<size_t> SegmentManager::discard_before(Lsn lsn) {
     segments_.erase(segments_.begin(),
                     segments_.begin() + static_cast<std::ptrdiff_t>(keep_from));
 
-    // **清单必须先于删文件重写**（与 truncate 同理）：先重写成只覆盖保留段，
-    // 任何崩溃点的清单都不会引用已删除的段；崩溃只会让没删完的头部段
-    // 「复活」（回收少做一点），绝不会让下次 open 拒绝启动。
-    rewrite_manifest_locked();
+    // **清单已先于本步重写完毕**（见上，失败会直接返回，什么都没删）。
+    // 任何崩溃点的清单都只覆盖保留段：崩溃只会让没删完的头部段「复活」
+    //（回收少做一点），绝不会让下次 open 拒绝启动。
 
     for (const uint64_t seg : doomed) {
         std::error_code ec;
@@ -924,6 +1039,19 @@ Result<size_t> SegmentManager::discard_before(Lsn lsn) {
     if (!st.ok()) return Result<size_t>::Err(st.error());
     // （清单已在删除文件之前重写完毕；roll_to_locked 此时不再追加条目。）
 
+    // 删除是目录项变更：不刷目录的话，崩溃后可能看到「清单已不含这些段，
+    // 但文件仍在」——那只是回收少做一点（安全）；反过来若目录项的删除
+    // 先于清单持久化被观察到，就会看到「清单还有、文件已没」，下次 open
+    // 拒绝启动。故删除完成后必须刷一次目录。
+    if (!doomed.empty()) {
+        std::string derr;
+        const io::DirSyncResult ds = io::fsync_dir(dir_, &derr);
+        if (ds == io::DirSyncResult::kFailed) {
+            return Result<size_t>::Err(
+                "directory fsync failed after discarding segments: " + derr);
+        }
+    }
+
     return Result<size_t>::Ok(keep_from);
 }
 
@@ -931,6 +1059,17 @@ Status SegmentManager::truncate(Lsn lsn) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (fd_ < 0) return Status::Err("segment manager not open");
     if (segments_.empty()) return Status::Err("no segments");
+    // kNullLsn == 0：截断语义是「移除所有 lsn >= 给定值」，0 会删掉整份
+    // WAL（含唯一可用的检查点）。这是已运行证实的清库路径，必须在**最低层**
+    // 拒绝——WalEngine::truncate 的守卫只是第一道防线，本层是真正的兜底，
+    // 任何绕过门面直接使用 SegmentManager 的调用方（retention / shipper /
+    // 管理工具）同样受保护。checkpoint.cpp 里「SegmentManager::truncate 会
+    // 显式拒绝 kNullLsn」的注释指的就是这里。
+    if (lsn == kNullLsn) {
+        return Status::Err(
+            "truncate: refusing kNullLsn/0 — it would erase the entire WAL "
+            "(including the checkpoint). Pass a real truncate watermark.");
+    }
 
     // 1. 找出第一个「末条 LSN >= 截断点」的段 —— 它是**边界段**，
     //    自身保留（只截尾部），其后所有整段都要删除。
@@ -946,6 +1085,15 @@ Status SegmentManager::truncate(Lsn lsn) {
         return Status::Ok();  // 截断点在所有数据之后：无事可做
     }
     const uint64_t keep_seg = segments_[boundary].seg_no;
+
+    // **先重写清单（目标状态：只保留 [0, boundary]），失败则原样返回。**
+    // 此后任何崩溃点，磁盘上的清单都不会引用即将被删的段；反过来（旧实现：
+    // 先裁内存目录、再调 void 重写、失败只置标志、然后照样删文件）会留下
+    // 「清单列着已删段」→ 下次 open 报「清单说有、文件不在」而拒绝启动。
+    // 清单只列已关闭段，所以保留 boundary+1 段时写前 boundary 条。
+    const Status mw = write_manifest_entries_locked(
+        manifest_entries_range(segments_, 0, boundary + 1));
+    if (!mw.ok()) return mw;
 
     // 2. 关闭当前 fd。边界段可能不是当前段——截断点落在历史段时，
     //    当前段整段都在删除范围内，必须连它的文件一起删。
@@ -964,12 +1112,9 @@ Status SegmentManager::truncate(Lsn lsn) {
     // 当前段」的原因：保留当前段会在它与边界段之间留下无法填补的段号缺口。
     segments_.resize(boundary + 1);
 
-    // **清单必须先于删文件重写。** 顺序反过来（先删后写）时，「删完若干段、
-    // 清单还没重写」的崩溃会让清单列着磁盘上已不存在的段，下次 open 直接
-    // 拒绝启动。先重写后删除，则任何崩溃点的清单都只覆盖确定保留的段：
+    // **清单已先于删文件重写**（见上方，失败直接返回、未动任何状态）。
     // 崩溃只会让删不完的尾部段「复活」（截断丢失，与 FAULT_POINT 之前的
     // 语义一致），绝不会让 WAL 打不开。
-    rewrite_manifest_locked();
 
     for (const uint64_t seg : doomed) {
         std::error_code ec;
@@ -1015,6 +1160,12 @@ Status SegmentManager::truncate(Lsn lsn) {
 if (io::truncate(fd_, cut) != 0) {
         return io_err("ftruncate failed", current_path_);
     }
+    // 截断必须落盘：否则崩溃后文件尾又「长回来」。截断本身是元数据操作，
+    // 只改 inode 不回写数据页；不 fsync 的话，已经承诺删除的记录在下次
+    // open 时仍可能被读到（且与内存里的 file_end_lsn_ 不一致）。
+    if (io::fsync(fd_) != 0) {
+        return io_err("fsync after truncate failed", current_path_);
+    }
     // 边界段的边车索引已随尾部截断而失效（它指向被删掉的偏移）。
     // 必须删除：留着它会让下一次 read_range seek 到不存在的区域。
     // 代价只是该段下次读时退化为从段首扫。
@@ -1024,6 +1175,17 @@ if (io::truncate(fd_, cut) != 0) {
     // file_end_lsn_ 必须同步回退：否则 recover() 会用陈旧的末尾 LSN 重置
     // LSN 分配器，导致已截断的 LSN 被重新分配（文件内出现重复 LSN）
     reindex_current();
+    // 删除/截断都是目录项或 inode 变更：文件 fsync 已经保证边界段的新长度
+    // 落盘，这里再刷目录，让「尾部段已删除」这一事实也持久化。若不刷，
+    // 崩溃后可能看到清单已裁剪、尾部段文件仍在（安全，回收少做一点），
+    // 或者在极端实现里看到相反顺序（致命）。Windows 上为 kUnsupported。
+    if (!doomed.empty()) {
+        std::string derr;
+        const io::DirSyncResult ds = io::fsync_dir(dir_, &derr);
+        if (ds == io::DirSyncResult::kFailed) {
+            return Status::Err("directory fsync failed after truncate: " + derr);
+        }
+    }
     // （清单已在删除文件之前重写，见上方 rewrite_manifest_locked 的说明。）
     // 崩溃点：截断已落盘（恢复应反映截断后的状态）
     FAULT_POINT("wal_after_truncate");

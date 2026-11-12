@@ -22,6 +22,31 @@ uint32_t entry_crc(const ManifestEntry& e) {
     return crc32c(&tmp, kEntryCrcCover);
 }
 
+std::string parent_dir(const std::string& path) {
+    const std::filesystem::path p(path);
+    const std::filesystem::path par = p.parent_path();
+    return par.empty() ? std::string(".") : par.string();
+}
+
+// 目录项持久化。`fsync(fd)` 只保证文件内容，不保证「这个文件/这次 rename
+// 存在于目录里」。崩溃后目录项丢失等价于文件从未出现，因此清单的 rename
+// 与首次创建都必须再刷一次父目录。
+//
+// 返回值约定：只有 kFailed 才是错误。Windows 返回 kUnsupported —— 那意味着
+// 「本次没有持久化，且平台无法做到」，既不伪造成功，也不让调用方误以为
+// 写清单失败而中止（那会让一次合法的段滚动被当成致命错误）。
+bool sync_parent_dir(const std::string& path, const char* what, std::string* err) {
+    std::string derr;
+    const io::DirSyncResult ds = io::fsync_dir(parent_dir(path), &derr);
+    if (ds == io::DirSyncResult::kFailed) {
+        if (err != nullptr) {
+            *err = std::string(what) + " directory fsync failed: " + derr;
+        }
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool manifest_load(const std::string& path, std::vector<ManifestEntry>* out,
@@ -98,7 +123,9 @@ bool manifest_append(const std::string& path, const ManifestEntry& e,
     // 新建时先写头；已存在则保留既有条目直接追加
     const uint64_t fsize = io::file_size(fd);
     uint64_t off;
+    bool created_new = false;
     if (fsize == 0) {
+        created_new = true;
         ManifestHeader hdr{};
         hdr.magic = kManifestMagic;
         hdr.version = kManifestVersion;
@@ -116,7 +143,24 @@ bool manifest_append(const std::string& path, const ManifestEntry& e,
         if (err) *err = "manifest header torn; rewrite required";
         return false;
     } else {
-        off = fsize;
+        // 上一次 append 可能在条目中间崩溃，留下一个**撕裂的尾部**：
+        // fsize - header 不是条目大小的整数倍。直接按 fsize 追加会让这个
+        // 半截条目永远留在清单中间，下次 load 的「逐条校验」从这里停止，
+        // 于是**所有后续条目都读不到**——清单永久失效，每次 open 都退化成
+        // 全目录扫描。先把这个不完整尾巴截掉，再在完整边界上追加。
+        const uint64_t pay = fsize - sizeof(ManifestHeader);
+        const uint64_t partial = pay % sizeof(ManifestEntry);
+        if (partial != 0) {
+            const uint64_t aligned = fsize - partial;
+            if (io::truncate(fd, aligned) != 0) {
+                io::close(fd);
+                if (err) *err = "manifest torn tail truncate failed: " + path;
+                return false;
+            }
+            off = aligned;
+        } else {
+            off = fsize;
+        }
     }
 
     if (io::pwrite(fd, &rec, sizeof(rec), off) !=
@@ -132,6 +176,12 @@ bool manifest_append(const std::string& path, const ManifestEntry& e,
         return false;
     }
     io::close(fd);
+    // 首次创建：文件内容的 fsync 不含「目录里出现了这个文件」这一事实，
+    // 崩溃后清单可能整个消失——open 会退化为全量扫描（正确但慢），
+    // 更糟的是若此时还有段文件已被回收，就会丢历史。刷一次父目录。
+    if (created_new && !sync_parent_dir(path, "manifest create", err)) {
+        return false;
+    }
     return true;
 }
 
@@ -182,6 +232,13 @@ bool manifest_rewrite(const std::string& path,
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
         if (err) *err = "manifest rename failed: " + ec.message();
+        return false;
+    }
+    // rename 只改了目录项，rename 本身不持久：崩溃后可能看到旧清单（旧清单
+    // 也完整，只是落后，安全）也可能看到新清单。真正危险的是「tmp 还在、
+    // 目标被替换了一半」——那是文件系统保证之外的事。刷父目录把「rename
+    // 已发生」落盘，使下次 open 只会二选一地看到旧或新清单。
+    if (!sync_parent_dir(path, "manifest rename", err)) {
         return false;
     }
     return true;

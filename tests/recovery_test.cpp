@@ -112,6 +112,77 @@ void test_crc32c_agreement() {
     // 已知的 CRC32C 标准测试向量："123456789" -> 0xE3069283
     const char* check = "123456789";
     CHECK_MSG(crc32c(check, 9) == 0xE3069283u, "CRC32C check vector");
+
+    // RFC 3720 Appendix B.4（iSCSI CRC-32C）的其余标准向量
+    std::vector<std::byte> zeros(32, std::byte{0x00});
+    CHECK_MSG(crc32c(zeros.data(), zeros.size()) == 0x8A9136AAu,
+              "CRC32C vector: 32 x 0x00");
+    std::vector<std::byte> ones(32, std::byte{0xFF});
+    CHECK_MSG(crc32c(ones.data(), ones.size()) == 0x62A8AB43u,
+              "CRC32C vector: 32 x 0xFF");
+    std::vector<std::byte> inc(32), dec(32);
+    for (size_t i = 0; i < 32; ++i) {
+        inc[i] = static_cast<std::byte>(i & 0xFF);
+        dec[i] = static_cast<std::byte>((31 - i) & 0xFF);
+    }
+    CHECK_MSG(crc32c(inc.data(), inc.size()) == 0x46DD794Eu,
+              "CRC32C vector: 0x00..0x1F ascending");
+    CHECK_MSG(crc32c(dec.data(), dec.size()) == 0x113FDB5Cu,
+              "CRC32C vector: 0x1F..0x00 descending");
+}
+
+// CRC 是单一标准口径：同一份字节只替换 crc32c 字段时，错误值与未来版本
+// 都必须被拒绝；段头的覆盖范围与「只取反一次」也要锁死，避免以后悄悄
+// 变成另一种变体。
+void test_crc_rejects_wrong_value_and_version() {
+    WalRecordHeader h{};
+    h.magic = kRecordMagic;
+    h.version = kFormatVersion;
+    h.lsn = 1;
+    h.prev_lsn = 0;
+    h.txn_id = 9;
+    h.type = static_cast<uint32_t>(RecordType::UPDATE);
+    h.length = 5;
+    std::vector<std::byte> body(5, std::byte{0x5A});
+
+    WalRecordHeader good = h;
+    good.crc32c = record_crc(good, body.data());
+    CHECK_MSG(verify_record(good, body.data()),
+              "标准 CRC 记录必须校验通过");
+
+    // 只改 crc 字段：翻转一位就必须被拒
+    WalRecordHeader bad = good;
+    bad.crc32c ^= 0x00000001u;
+    CHECK_MSG(!verify_record(bad, body.data()),
+              "CRC 值翻转一位后必须被拒绝");
+
+    // body 被篡改但 CRC 未变：必须被拒
+    std::vector<std::byte> tampered = body;
+    tampered[2] ^= std::byte{0x01};
+    CHECK_MSG(!verify_record(good, tampered.data()),
+              "body 被篡改后必须被拒绝");
+
+    // 高于当前版本：必须拒绝，不猜测任何其它算法
+    WalRecordHeader future = good;
+    future.version = static_cast<uint16_t>(kFormatVersion + 1);
+    CHECK_MSG(!verify_record(future, body.data()),
+              "未来版本记录必须拒绝");
+
+    // 段头：同一份字节的标准值必须可复算；翻转一位必须不匹配
+    SegmentHeader sh{};
+    sh.magic = kSegmentMagic;
+    sh.version = kFormatVersion;
+    sh.segment_no = 3;
+    sh.start_lsn = 42;
+    CHECK_MSG(segment_header_crc(sh) ==
+                  (crc32c_extend(0xFFFFFFFFu, &sh,
+                                 offsetof(SegmentHeader, crc32c)) ^
+                   0xFFFFFFFFu),
+              "段头 CRC 必须是标准 CRC-32C（只取反一次）");
+    SegmentHeader sh_bad = sh;
+    sh_bad.start_lsn ^= 1;
+    CHECK_MSG(segment_header_crc(sh_bad) != segment_header_crc(sh),
+              "段头被篡改后 CRC 必须变化");
 }
 
 // T2: CRC 损坏（文件中段）必须拒绝启动，不得静默截断
@@ -344,6 +415,9 @@ void test_flush_already_durable_after_reopen(const std::string& base) {
 void test_dir_lock_rejects_second_open(const std::string& base) {
     const std::string dir = base + "/dirlock";
     std::filesystem::remove_all(dir);
+    // 同一次运行里还会开另一个目录；上一轮残留的旧内容会让本次断言受污染，
+    // 所以一并清掉（不影响被测行为）。
+    std::filesystem::remove_all(base + "/dirlock_other");
 
     {
         WalEngine a({dir});
@@ -1340,6 +1414,7 @@ int main() {
     };
 
     test_crc32c_agreement();  // 无 base 参数
+    test_crc_rejects_wrong_value_and_version();  // 无 base 参数
     run("corruption_rejected", test_corruption_rejected);
     run("torn_tail_truncated", test_torn_tail_truncated);
     run("missing_segment_errors", test_missing_segment_errors);

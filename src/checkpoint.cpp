@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <shared_mutex>
 
 namespace wal {
 
@@ -46,7 +47,9 @@ uint8_t get8(const std::vector<std::byte>& b, size_t& off) {
 
 Result<std::vector<std::byte>> encode_checkpoint(const CheckpointData& d) {
     std::vector<std::byte> b;
-    b.reserve(24 + d.att.size() * 25 + d.dpt.size() * 16);
+    b.reserve(kCheckpointHeaderSize +
+              d.att.size() * kCheckpointAttEntrySize +
+              d.dpt.size() * kCheckpointDptEntrySize);
 
     put32(b, kCheckpointMagic);
     put32(b, kCheckpointVersion);
@@ -63,9 +66,20 @@ Result<std::vector<std::byte>> encode_checkpoint(const CheckpointData& d) {
     std::sort(txns.begin(), txns.end());
     for (uint64_t t : txns) {
         const TxnState& st = d.att.at(t);
+        // 约束：只有快照时仍未结束的事务才能以 kActive 身份进入 ATT。
+        // kActive 却带 commit_lsn 是自相矛盾的（有 COMMIT 记录就不该活跃），
+        // 一旦写出，恢复会拿这个条目去 Undo 一个可能已提交的事务——把已
+        // 提交数据改回去，且没人会再撤销这次回滚。宁可让检查点写失败。
+        if (st.status == TxnStatus::kActive && st.commit_lsn != kNullLsn) {
+            return Result<std::vector<std::byte>>::Err(
+                "checkpoint ATT txn " + std::to_string(t) +
+                " is active but carries commit_lsn " +
+                std::to_string(st.commit_lsn));
+        }
         put64(b, t);
         put64(b, st.first_lsn);
         put64(b, st.last_lsn);
+        put64(b, st.commit_lsn);
         put8(b, static_cast<uint8_t>(st.status));
     }
 
@@ -79,7 +93,7 @@ Result<std::vector<std::byte>> encode_checkpoint(const CheckpointData& d) {
 }
 
 Result<CheckpointData> decode_checkpoint(const std::vector<std::byte>& body) {
-    if (body.size() < 24) {
+    if (body.size() < kCheckpointHeaderSize) {
         return Result<CheckpointData>::Err(
             "checkpoint body too short: " + std::to_string(body.size()));
     }
@@ -100,13 +114,24 @@ Result<CheckpointData> decode_checkpoint(const std::vector<std::byte>& body) {
     const uint32_t n_txn = get32(body, off);
     const uint32_t n_pages = get32(body, off);
 
-    // 提前校验总长，避免逐条读时越界才发现截断
-    const size_t need = off + static_cast<size_t>(n_txn) * 25 +
-                        static_cast<size_t>(n_pages) * 16;
+    // 提前校验总长，避免逐条读时越界才发现截断。
+    // **条目长度必须与此处、编码端、以及本文件顶部的字段顺序三者一致。**
+    // ATT 从 25 → 33 字节后，这里若仍按 25 算，n_txn 条目的真实长度会比
+    // 校验值大：body.size() != need 会先报「长度不符」；但若 n_txn 恰好被
+    // 篡改成更小的值、且 DPT 为 0，则 body 尾部会剩下未消费的字节而校验
+    // 通过——这正是「旧 25 字节 ATT 被当成新格式」的入口，必须靠版本 +
+    // 精确长度的双重校验堵住。
+    const size_t need = off + static_cast<size_t>(n_txn) *
+                                  kCheckpointAttEntrySize +
+                        static_cast<size_t>(n_pages) *
+                                  kCheckpointDptEntrySize;
     if (body.size() != need) {
         return Result<CheckpointData>::Err(
             "checkpoint length mismatch: have " + std::to_string(body.size()) +
-            ", need " + std::to_string(need));
+            ", need " + std::to_string(need) + " (" + std::to_string(n_txn) +
+            " ATT x " + std::to_string(kCheckpointAttEntrySize) + "B + " +
+            std::to_string(n_pages) + " DPT x " +
+            std::to_string(kCheckpointDptEntrySize) + "B)");
     }
 
     for (uint32_t i = 0; i < n_txn; ++i) {
@@ -114,6 +139,7 @@ Result<CheckpointData> decode_checkpoint(const std::vector<std::byte>& body) {
         const uint64_t tid = get64(body, off);
         st.first_lsn = get64(body, off);
         st.last_lsn = get64(body, off);
+        st.commit_lsn = get64(body, off);
         const uint8_t s = get8(body, off);
         if (s > static_cast<uint8_t>(TxnStatus::kAborted)) {
             return Result<CheckpointData>::Err(
@@ -121,6 +147,13 @@ Result<CheckpointData> decode_checkpoint(const std::vector<std::byte>& body) {
                 " for txn " + std::to_string(tid));
         }
         st.status = static_cast<TxnStatus>(s);
+        // 与编码端同一条约束：active 却带 commit_lsn 的条目自相矛盾。
+        if (st.status == TxnStatus::kActive && st.commit_lsn != kNullLsn) {
+            return Result<CheckpointData>::Err(
+                "checkpoint ATT txn " + std::to_string(tid) +
+                " is active but carries commit_lsn " +
+                std::to_string(st.commit_lsn));
+        }
         d.att[tid] = st;
     }
 
@@ -143,28 +176,41 @@ Result<Lsn> create_checkpoint(WalEngine& wal, BufferPool& pool,
         return Result<Lsn>::Err("create_checkpoint: WAL engine is not open");
     }
 
-    // 1. CHECKPOINT_BEGIN **先于**任何状态采集落日志。
+    // 1+2. **CHECKPOINT_BEGIN 的 append、ATT 采集、DPT 采集三者必须在同一次
+    //        append_gate 独占区内完成。**
     //
-    //    采集 ATT 的时机必须晚于这一步。否则：
-    //        t0  采集 ATT —— 事务 T 还不在表里
-    //        t1  T 的 BEGIN 落日志，LSN = L < K
-    //        t2  append CHECKPOINT_BEGIN，LSN = K
-    //    恢复时 Analysis 从 K+1 起扫，扫不到 L；检查点的 ATT 里也没有 T。
-    //    → 恢复漏掉 T，不 Undo，**未提交改动留在页上变成可见数据**。
-    //    这个窗口覆盖 collect_dpt() 与编码的耗时，不是几条指令的窄缝。
-    //    详见 checkpoint.h 的完整推导。
-    const Result<Lsn> begin =
-        wal.append(RecordType::CHECKPOINT_BEGIN, 0, kNullLsn, {});
-    if (!begin.ok()) return Result<Lsn>::Err(begin.error());
-
-    // 2. 现在才采集 ATT + DPT。
+    //    旧顺序是「先 append BEGIN，再取独占闸门采 ATT/DPT」。这留下一个
+    //    致命窗口：K = CHECKPOINT_BEGIN 之后、独占闸门真正拿到之前，事务仍可
+    //    继续 append UPDATE。分析从 ADV 的种子 last_lsn 继续，而扫描区间是
+    //    [K+1, end)——那些「LSN > K 且已被计入种子 last_lsn」的 UPDATE 会被
+    //    再扫一遍；种子的 expected_prev 等于这条记录自己的 LSN，于是
+    //    `prev_lsn != expected_prev` → **broken_chains**，恢复直接拒绝，
+    //    或更糟：被误判后去 Undo。并发检查点用例正是死在这里（[430,485)）。
     //
-    //    DPT 必须在**任何刷盘之前**采集。flush_dirty 会清掉已上报的
-    //    rec_lsn，之后再采就只剩还没刷的页，恢复时会漏掉已刷的那部分。
+    //    把 BEGIN 也放进临界区后，快照时刻与 K 严格重合：
+    //      · LSN <= K 的改动：已在 ATT/DPT 里，扫描区间 [K+1,end) 看不到它们；
+    //      · LSN > K 的改动：不在快照里，由增量 Analysis 覆盖。
+    //    两者不再重叠，链校验的 expected_prev 才能成立。
+    //
+    //    锁序 gate → pool（collect_dpt）→ coordinator（append 内部）。
+    //    与 update 的 gate → maintenance/pool、truncate 的 gate → maintenance
+    //    一致，无逆序。
     CheckpointData d;
-    d.att = att_provider(wal);
-    d.dpt = collect_dpt(pool);
-    d.begin_lsn = begin.value();
+    Lsn begin_lsn = kNullLsn;
+    {
+        std::unique_lock<std::shared_mutex> gate(
+            wal.txn_registry().append_gate());
+        const Result<Lsn> begin =
+            wal.append(RecordType::CHECKPOINT_BEGIN, 0, kNullLsn, {});
+        if (!begin.ok()) return Result<Lsn>::Err(begin.error());
+        begin_lsn = begin.value();
+
+        // DPT 必须在**任何刷盘之前**采集。flush_dirty 会清掉已上报的
+        // rec_lsn，之后再采就只剩还没刷的页，恢复时会漏掉已刷的那部分。
+        d.att = att_provider(wal);
+        d.dpt = collect_dpt(pool);
+    }
+    d.begin_lsn = begin_lsn;
 
     // 3. append CHECKPOINT_END（body 里要带上 begin_lsn）
     const Result<std::vector<std::byte>> body = encode_checkpoint(d);
@@ -194,7 +240,10 @@ Result<Lsn> create_checkpoint(WalEngine& wal, BufferPool& pool,
 
 Result<Lsn> create_checkpoint(WalEngine& wal, BufferPool& pool) {
     return create_checkpoint(
-        wal, pool, [](WalEngine& w) { return w.txn_registry().snapshot(); });
+        wal, pool,
+        // 调用时 create_checkpoint 已持有 append_gate 独占锁，不能再走
+        // snapshot()（同一线程对 std::shared_mutex 重复加锁会死锁）。
+        [](WalEngine& w) { return w.txn_registry().snapshot_locked(); });
 }
 
 Result<Lsn> create_checkpoint(WalEngine& wal, BufferPool& pool,
@@ -208,26 +257,43 @@ Result<CheckpointData> find_last_checkpoint(WalEngine& wal, Lsn end_lsn,
     if (found_out != nullptr) *found_out = false;
     if (end_lsn <= 1) return Result<CheckpointData>::Ok(CheckpointData{});
 
-    const Result<std::vector<WalRecord>> recs = wal.scan(1, end_lsn);
-    if (!recs.ok()) return Result<CheckpointData>::Err(recs.error());
-
+    // 流式扫描：本函数面对的是 [1, end)——可能覆盖整份日志。全量物化所有
+    // 记录只为挑出检查点，是 O(日志长度) 的内存峰值；这里只保留最后一条
+    // 完整检查点的解码结果。
     CheckpointData last;
     bool found = false;
-    for (const WalRecord& r : recs.value()) {
-        if (static_cast<RecordType>(r.header.type) != RecordType::CHECKPOINT_END) {
-            continue;
-        }
-        const Result<CheckpointData> d = decode_checkpoint(r.body);
-        // 损坏的检查点必须报错，不能静默跳过——那会让调用方以为它拿到了
-        // 可用的状态，而实际是从一个错误的起点恢复。早于此的完整检查点
-        // 仍是合法候选，故不直接终止恢复，但必须在 error 里说明。
-        if (!d.ok()) {
-            return Result<CheckpointData>::Err(
-                "checkpoint at lsn " + std::to_string(r.header.lsn) +
-                " is corrupt: " + d.error());
-        }
-        last = d.value();
-        found = true;
+    // 损坏的检查点不能直接让「更早的完整检查点」失效。按 LSN 升序扫描时，
+    // 一条损坏的 CHECKPOINT_END 之后若又出现完整的检查点，后者仍是最新可用
+    // 状态；若一直没出现，则早于损坏点的完整检查点仍是合法候选——它的
+    // ATT/DPT 是自包含的，从它起重放只是多重放一段，不会丢数据。
+    //
+    // 只有「有损坏且从头到尾没有一条完整检查点」时才报错，避免把损坏
+    // 伪装成「从未有过检查点」（那会让调用方从 1 开始或误判为空库）。
+    std::string first_decode_error;
+    const Result<size_t> n = wal.scan_stream(
+        1, end_lsn,
+        [&](const WalRecord& r) -> Status {
+            if (static_cast<RecordType>(r.header.type) !=
+                RecordType::CHECKPOINT_END) {
+                return Status::Ok();
+            }
+            const Result<CheckpointData> d = decode_checkpoint(r.body);
+            if (!d.ok()) {
+                if (first_decode_error.empty()) {
+                    first_decode_error =
+                        "checkpoint at lsn " + std::to_string(r.header.lsn) +
+                        " is corrupt: " + d.error();
+                }
+                return Status::Ok();   // 保留此前（或之后）发现的完整检查点
+            }
+            last = d.value();
+            found = true;
+            return Status::Ok();
+        });
+    if (!n.ok()) return Result<CheckpointData>::Err(n.error());
+
+    if (!found && !first_decode_error.empty()) {
+        return Result<CheckpointData>::Err(first_decode_error);
     }
     if (!found) return Result<CheckpointData>::Ok(CheckpointData{});
     if (found_out != nullptr) *found_out = true;
@@ -390,6 +456,37 @@ Result<RecoveryReport> recover(WalEngine& wal, BufferPool& pool) {
         ~RecoveryModeGuard() { w.end_recovery(); }
     } mode_guard{wal};
 
+    // begin_recovery 只挡**新**的 append（含裸 append：恢复模式下任何线程的
+    // append 都被拒），但挡不住已经越过检查、正在「append → apply」途中的
+    // 事务。所以还要持 append_gate **独占**：等所有在途 update/commit/abort
+    // 走完（它们持共享闸门），此后到恢复结束前不可能有任何事务性写入。
+    //
+    // Undo 写 CLR 走的是裸 wal.append()，它不取 append_gate（只取
+    // maintenance 共享），因此在独占闸门内调用不会自死锁。锁序
+    // gate → pool/coordinator 与 update/commit/truncate 一致，无逆序。
+    //
+    // 注意与低层 WalEngine::recover() 的分工：那边持的是 append_gate +
+    // maintenance 双独占（因为它要停写线程、重开段文件、重置分配器）；
+    // 本函数不停写线程——恢复恰恰需要写线程把 CLR 组提交刷盘——所以只持
+    // append_gate 独占。
+    std::unique_lock<std::shared_mutex> txn_gate(wal.txn_registry().append_gate());
+
+    // 在取 end 快照**之前**把 ring 里已 push 的记录全部刷到段文件。
+    // Analysis 的 scan 读的是磁盘：一条已 append、未落盘的记录会被判成
+    // 「record missing」，链校验失败 → 恢复拒绝。先排空再快照，磁盘可见性
+    // 与 end 严格一致。
+    {
+        const Lsn pending = wal.next_lsn();
+        if (pending > 1) {
+            const Status drained = wal.flush(pending - 1);
+            if (!drained.ok()) {
+                return Result<RecoveryReport>::Err(
+                    "recover: cannot make in-flight records durable: " +
+                    drained.error());
+            }
+        }
+    }
+
     const Lsn end = wal.next_lsn();
     bool has_ckpt = false;
     const Result<CheckpointData> ck = find_last_checkpoint(wal, end, &has_ckpt);
@@ -524,6 +621,44 @@ Result<RecoveryReport> recover(WalEngine& wal, BufferPool& pool) {
     return Result<RecoveryReport>::Ok(std::move(rep));
 }
 
+Status truncate_wal(WalEngine& wal, BufferPool& pool, Lsn lsn) {
+    // kNullLsn 会被 WalEngine::truncate 拒绝，这里提前一步给出更直接的错误。
+    if (lsn == kNullLsn) {
+        return Status::Err(
+            "truncate_wal: refusing kNullLsn/0 — it would erase the entire "
+            "WAL (including the checkpoint)");
+    }
+
+    // 1. 先把所有脏页落盘。此刻 WAL 完整：任何脏页的 page_lsn 都能被刷到
+    //    对应的 durable 位置。截断之后这条前提消失（引用的记录可能已删）。
+    const Result<FlushResult> fr = pool.flush_dirty(wal);
+    if (!fr.ok()) {
+        return Status::Err("truncate_wal: flush before truncate failed: " +
+                           fr.error());
+    }
+
+    // 2. 截断（内部持 append_gate 独占 + 维护窗口，跨 stop→truncate→reset→start）
+    const Status st = wal.truncate(lsn);
+    if (!st.ok()) return Status::Err("truncate_wal: " + st.error());
+
+    // 3. 回绕页缓存元数据。理论上第 1 步之后没有脏页；但 flush 与 truncate
+    //    取闸门之间存在窄缝，并发 update 可能在缝里弄脏页。先重试一次
+    //    flush + rewind；仍失败则显式报错——带着旧纪元 page_lsn 的脏页
+    //    既不能刷（WAL-before-page 的水位语义已失效）也不能清（等于无日志
+    //    写页），只能让调用方决定。
+    Status rw = pool.handle_lsn_rewind();
+    if (!rw.ok()) {
+        const Result<FlushResult> fr2 = pool.flush_dirty(wal);
+        if (!fr2.ok()) {
+            return Status::Err("truncate_wal: post-truncate flush failed: " +
+                               fr2.error());
+        }
+        rw = pool.handle_lsn_rewind();
+    }
+    if (!rw.ok()) return Status::Err("truncate_wal: " + rw.error());
+    return Status::Ok();
+}
+
 Result<Lsn> compute_truncate_lsn(WalEngine& wal,
                                  const CheckpointData* last_ckpt) {
     const Lsn end = wal.next_lsn();
@@ -532,6 +667,16 @@ Result<Lsn> compute_truncate_lsn(WalEngine& wal,
         last_ckpt ? Result<CheckpointData>::Ok(*last_ckpt)
                   : find_last_checkpoint(wal, end, &has_ckpt);
 
+    // **不能把「读检查点失败」当成「没有检查点」。** 后者会静默返回 0，
+    // 调用方随后 truncate(0) 就把整份 WAL（含唯一可用的检查点）删光。
+    if (!ck.ok()) {
+        return Result<Lsn>::Err("compute_truncate_lsn: " + ck.error());
+    }
+
+    // 真的没有检查点：返回 kNullLsn 表示「无水位，不截断任何东西」。
+    // 与 C8 的接口语义一致；SegmentManager::truncate 会显式拒绝 kNullLsn。
+    if (!has_ckpt) return Result<Lsn>::Ok(kNullLsn);
+
     Lsn limit = kNullLsn;
     auto relax = [&limit](Lsn v) {
         if (v != kNullLsn) {
@@ -539,13 +684,28 @@ Result<Lsn> compute_truncate_lsn(WalEngine& wal,
         }
     };
 
-    if (ck.ok() && has_ckpt) {
-        // 检查点 redo 起点：截断掉它之前的日志，重启时仍可从检查点恢复
-        relax(compute_redo_start(ck.value().dpt));
-        // 活跃事务的最早 first_lsn：它们要沿 prev_lsn 链回滚
-        for (const auto& kv : ck.value().att) {
-            if (!kv.second.finished()) relax(kv.second.first_lsn);
-        }
+    // 检查点 redo 起点：截断掉它之前的日志，重启时仍可从检查点恢复。
+    //
+    // **DPT 为空时必须退到检查点自身的 LSN**，理由与 recover() 完全相同
+    //（见 checkpoint.cpp 里 redo_start 的推导）：DPT 为空时
+    // compute_redo_start 返回 kNullLsn，若照原样忽略，limit 会保持 0，
+    // 调用方一 truncate(0) 就清空整份 WAL。这是一条已运行证实的清库路径。
+    relax(compute_redo_start(ck.value().dpt));
+    if (limit == kNullLsn && ck.value().begin_lsn != kNullLsn) {
+        relax(ck.value().begin_lsn);
+    }
+    // 活跃事务的最早 first_lsn：它们要沿 prev_lsn 链回滚
+    for (const auto& kv : ck.value().att) {
+        if (!kv.second.finished()) relax(kv.second.first_lsn);
+    }
+
+    // 有检查点却推导不出任何水位（例如手工构造的 CheckpointData 里
+    // begin_lsn 也是 kNullLsn）：显式失败，绝不返回 0 让调用方误截断。
+    if (limit == kNullLsn) {
+        return Result<Lsn>::Err(
+            "compute_truncate_lsn: checkpoint has empty DPT and no begin_lsn; "
+            "safe truncate watermark cannot be determined (refusing to "
+            "return 0, which would erase the whole WAL)");
     }
 
     // **有意的不完整**：复制侧（shipper）与备份侧的截断水位未知，

@@ -4,6 +4,36 @@
 > 规划中但尚未实现的部分标注 `[未实现]`，集中放在第七章与第十三章。
 > 第十三章记录文档与实现的历史差异，供追溯。
 
+## 〇、变更记录
+
+### 2026-11-12 第二轮正确性修复（对照 review-round2.md）
+
+- **磁盘格式版本升为 2（不兼容变更）**：记录/段 CRC 统一为标准 CRC-32C
+  （单次取反），检查点 ATT v2（33 字节，含 `commit_lsn`），页文件槽位扩展
+  16 字节尾块（`PageTrailer`：magic + 页 CRC）。**旧版本数据一律不可读**，
+  需要专门的迁移工具；读路径拒绝更高版本，不兼容旧口径。
+- **事务状态机**：新增 `kCommitPending` / `kAbortPending`（§5.2）。终态
+  记录只追加一次，flush 失败后重试只重 flush。
+- **恢复期 Undo 改为全局 LSN 降序交错**（§7.9），不再逐事务完整回滚。
+- **恢复扫描全部改流式**：`read_range_stream` / `scan_stream` 逐条交付，
+  analysis / redo / find_last_checkpoint 不再物化整份日志。
+- **页级撕裂可检测**：页 CRC 尾块，损坏页显式报错（§7.8.1）。page_lsn
+  **不持久化**——LSN 空间回绕（truncate）后盘上的旧值会让 redo 幂等判据
+  撒谎（静默丢页更新）；重启后 redo 盲重放本就幂等正确。新增
+  `truncate_wal(wal, pool, lsn)`：先刷脏页、截断、再清理页缓存的旧纪元
+  `page_lsn/rec_lsn`（`handle_lsn_rewind`）。
+- **恢复入口结构性互斥**：上层 `recover(wal, pool)` 持 `append_gate` 独占，
+  扫描前先排空 ring；`begin_recovery` 拒绝一切新 append。
+- **清库防线**：`WalEngine::truncate` 与 `SegmentManager::truncate` 双层
+  拒绝 `kNullLsn`；`compute_truncate_lsn` 空 DPT 退到检查点 begin_lsn。
+- **维护窗口**：新增 `maintenance_gate_` + `accepting_`，append 在分配
+  LSN 之前被拒（§5.1）。
+- **manifest 重写失败即中止删段**；目录 fsync（新段 / manifest rename /
+  删段后）。
+- **测试基建**：`FaultInjector::fail_syncs()`——非致命 sync 失败（写线程
+  存活），用于闭环验证 pending 状态机重试。
+
+
 ## 一、C++17 兼容性约束
 
 C++17 相比 C++20 缺少以下特性，方案中需替代：
@@ -366,7 +396,7 @@ private:
 #pragma pack(push, 1)
 struct WalRecordHeader {
     uint32_t magic;       // kRecordMagic = 0x57414C21 ("WAL!")
-    uint16_t version;     // kFormatVersion = 1
+    uint16_t version;     // kFormatVersion = 2（v1 为旧折叠 CRC，不兼容）
     uint16_t flags;       // 恒为 0
     uint64_t lsn;
     uint64_t prev_lsn;    // 同事务上一条记录；CLR 中复用为 undo_next_lsn
@@ -454,9 +484,20 @@ inline bool has_sse42() {
 }
 ```
 
-两个函数：`crc32c()`（含前后折叠）与 `crc32c_extend()`（增量，入参为
-未折叠的内部状态，初值 `0xFFFFFFFF`）。两条路径必须产生相同结果，由
-`test_crc32c_agreement` 用标准测试向量 `"123456789" -> 0xE3069283` 校验。
+两个函数：`crc32c()`（一次性，标准口径）与 `crc32c_extend()`（增量，
+入参为**未取反的内部状态**，初值 `0xFFFFFFFF`，调用方最后统一取反一次）。
+记录 / 段头 / 页尾块统一用 `crc32c_extend` 组合多个缓冲区后取反一次的
+**标准 CRC-32C**（见 `format.cpp` 的 `record_crc` / `segment_header_crc`、
+`buffer_pool.cpp` 的 `page_trailer_crc`）。
+
+> **版本 2 前的旧实现是「双重折叠」**：把已折叠值当未折叠状态续算再取反，
+> Make/verify 对称所以自洽，但不是标准 CRC-32C，且与 v2 的磁盘数据完全不
+> 兼容——这正是 `kFormatVersion` 升 2 的原因。读路径拒绝更高版本，不提供
+> 两种口径的兼容。
+
+标准测试向量（RFC 3720 Appendix B.4）：`"123456789" -> 0xE3069283`。
+MSVC 分支用 `__cpuid` 检测 SSE4.2（ECX bit 20），不支持则走软件表——
+「MSVC 始终提供 CRC32 指令」的说法是错的，编译器允许生成不等于 CPU 支持。
 
 > 注意软件回退的 slicing-by-8 实现：每个 8 字节拆成两个 32 位字，
 > 查表索引**必须掩码到 0xFF**。写成 `tbl[0][v >> 24]`（`v` 为 `uint64_t`）
@@ -492,20 +533,33 @@ while (!coordinator_->try_push(idx, lsn, wire)) {
 漏掉这个检查，写线程一旦停止（如故障注入触发）就永久挂死调用方——
 ring 再也不会被排空。
 
-### 5.2 事务层 `[未实现]`
+### 5.2 事务层 `[已实现]`
 
-以下模式在设计中定义，但 `Transaction` 类不存在：
+`include/wal/transaction.h`、`src/transaction.cpp`，测试
+`tests/transaction_test.cpp`。WAL-before-page 由 update() 的
+「append → touch → apply」顺序结构化保证（全程持 `append_gate` 共享锁，
+与检查点采集互斥，见 §7.10.8）。
 
-```cpp
-// 提交路径（示意，未实现）
-Status commit() {
-    Lsn commit_lsn = wal_->append(RecordType::COMMIT, txn_id_, last_lsn_, {});
-    return wal_->flush(commit_lsn);   // 返回前已 fsync
-}
+提交/回滚是**幂等状态机**，不是「append + flush」两行：
+
+```
+TxnRunState:
+  kNew → kRunning → kCommitPending → kCommitted
+                  → kAbortPending  → kAborted
 ```
 
-WAL-before-page 规则（数据页刷盘前对应 WAL 必须已持久化）依赖 buffer pool，
-当前无此能力。
+- `kCommitPending`：COMMIT 已追加但未持久化。此时**不能** abort（再写 CLR
+  会让 Analysis 看到「已注销事务的后续记录」，整份 WAL 拒绝恢复），唯一
+  安全动作是重试 `commit()`（只重 flush）或 fail-stop reopen。
+- `kAbortPending`：CLR 已全部写完、ABORT 已追加但未持久化。此时**不能**
+  重走回滚——再写一遍 CLR + ABORT 会在 ABORT 之后出现 CLR，同样判链断裂。
+  唯一安全动作是重试 `abort()`（只重 flush + flush_dirty + 注销）。
+- 终态记录各只追加一次（`commit_appended_` / `abort_appended_` 幂等闸门）。
+- commit 在 `append_gate` 共享锁内完成「append COMMIT → 注册表置
+  kCommitted → flush → remove」全过程；检查点快照（独占）因此不可能看到
+  「kActive 但 COMMIT 已落日志」的中间态（S1 的根因）。
+- flush 失败时注册表条目与行锁**有意保留**（fail-stop 语义），析构函数
+  打 stderr 后原样留给恢复期裁决。
 
 ### 5.3 组提交 `[已实现]`
 
@@ -1235,8 +1289,28 @@ struct Page {
 };
 ```
 
-持久化后端是 `PageStore` 抽象，提供 `FilePageStore`（第 id 页位于
-`id * kPageSize`）与测试用的内存实现。
+持久化后端是 `PageStore` 抽象（`read(id, PageImage&)` /
+`write(id, PageImage&)`，PageImage = 页数据 + page_lsn），提供
+`FilePageStore` 与测试用的内存实现。
+
+#### 7.8.1 页文件槽位与页级撕裂检测 `[已实现]`
+
+第 id 页占 `kPageSlotSize = kPageSize + 16` 字节，偏移 `id * kPageSlotSize`。
+尾块 `PageTrailer`（16 字节）：magic("PGTR") + 标准 CRC-32C（覆盖页数据）。
+
+- **撕裂页 / 位翻转显式报错**：槽位完整但校验不过 → `read` 返回错误并指明
+  页号。绝不静默补零——补零等于把半新半旧的页当空白页，已提交数据从此
+  不可见。
+- **文件尾部短读**（槽位从未完整写过）仍是新页语义：零页。
+- **page_lsn 刻意不持久化**：truncate 会把 LSN 空间回绕（分配器重置到
+  `file_end+1`），盘上的旧 page_lsn 与新纪元的 LSN 无法区分——redo 的
+  幂等判据会把新纪元 LSN 较小的已提交改动错误跳过（静默丢页更新）。
+  重启后 redo 从 redo_start 升序盲重放，等长更新幂等，正确性不依赖它。
+- **LSN 回绕后的页缓存清理**：truncate 后页缓存里遗留的 page_lsn/rec_lsn
+  属于旧纪元——留着会让 flush_dirty 去等「新纪元几乎到不了」的水位。
+  持有 BufferPool 的调用方必须用 `truncate_wal(wal, pool, lsn)`
+  （checkpoint.h）：先刷脏页 → 截断 → `handle_lsn_rewind()` 清理干净页的
+  旧纪元元数据（有脏页时显式报错，绝不无日志写页）。
 
 #### WAL-before-page 是结构性强制，不是文档约定
 
@@ -1340,7 +1414,17 @@ Result<Lsn> page_lsn(PageId id) const;
 数据类记录的 body 格式见 `include/wal/data_record.h`：**同时记录
 before-image 与 after-image**——只有新值的日志无法 Undo。
 
-Redo 的幂等条件是 `page->page_lsn() < rec.lsn`（`Page::page_lsn` 已就位）。
+Redo 的幂等条件是 `page_lsn >= rec.lsn` 即跳过；page_lsn 已随页持久化
+（§7.8.1），未缓存页由 `page_lsn()` 读穿透取得。Redo 与 Undo 均按池容量
+分批 `flush_dirty`——工作集超过帧数不再导致恢复失败。恢复扫描
+（analysis / redo / find_last_checkpoint）全部走 `scan_stream` 流式接口，
+不再一次性物化整份日志（大 WAL 的 OOM 风险）。
+
+**恢复期 Undo 按「所有 loser 的回滚动作按全局 LSN 降序交错」执行**，
+不是逐事务完整回滚：两个未提交事务交错写同一字节时，只有全局降序才能把
+它们从历史里一致地减掉。残余约束（实现无法消除）：无锁事务与**已提交**
+事务写过同一字节时，loser 的 before-image 仍会覆盖 winner 的值——严格
+2PL 下不存在这种交错，见 transaction.h 的构造函数约束。
 
 #### 7.9.1 三条必须同时成立的不变量
 

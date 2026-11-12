@@ -1,10 +1,32 @@
+#pragma once
 // crc32c.h —— CRC32C：SSE4.2 硬件加速 + 表驱动软件回退
 //
 // 无条件使用 _mm_crc32_u* 会在不支持 SSE4.2 的 CPU（老旧服务器、部分虚拟机
 // 会屏蔽该特性）上触发 SIGILL。这里做一次运行时特性检测，不支持则走软件表。
+//
+// ---------------------------------------------------------------------------
+// 算法
+// ---------------------------------------------------------------------------
+// 全仓库统一使用**标准 CRC-32C（Castagnoli）**：
+//   反射多项式 0x82F63B78，init 0xFFFFFFFF，处理完数据后取反一次，不做二次
+//   折叠；与 _mm_crc32_u8/u32/u64 的标准用法逐位一致（软件表与硬件指令只
+//   在速度上不同）。
+//   标准测试向量（来源：RFC 3720 Appendix B.4，iSCSI 的 CRC-32C 规定）：
+//     "123456789"              -> 0xE3069283
+//     32 字节全 0x00           -> 0x8A9136AA
+//     32 字节全 0xFF           -> 0x62A8AB43
+//     32 字节 0x00..0x1F 递增   -> 0x46DD794E
+//     32 字节 0x1F..0x00 递减   -> 0x113FDB5C
+//   组合多个缓冲区时用 crc32c_extend() 从**未取反的原始状态**续算，最后统一
+//   取反一次（见 format.cpp 的 record_crc / segment_header_crc）。
+// ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || \
     defined(_M_IX86)
@@ -13,6 +35,7 @@
 #endif
 
 namespace wal {
+
 namespace detail {
 
 constexpr uint32_t kPoly = 0x82F63B78u;  // Castagnoli 多项式（反射形式）
@@ -69,8 +92,16 @@ inline bool has_sse42() {
     static const bool ok = __builtin_cpu_supports("sse4.2");
     return ok;
 #elif defined(_MSC_VER)
-    // MSVC x64/x86 从 VS2012 起始终提供 CRC32 指令，无需额外检测
-    return true;
+    // 不能无条件返回 true：在屏蔽 SSE4.2 的虚拟机 / 老 CPU 上，
+    // 执行 _mm_crc32_u64 会触发非法指令。做一次 CPUID 运行时检测。
+    // 注意这**不改变**任何已写入磁盘的 CRC 值：SSE4.2 指令与软件表的
+    // 输出逐位一致，只是速度不同。
+    static const bool ok = [] {
+        int info[4] = {0, 0, 0, 0};
+        __cpuid(info, 1);
+        return (info[2] & (1 << 20)) != 0;   // ECX bit 20 = SSE4.2
+    }();
+    return ok;
 #else
     return true;
 #endif
@@ -81,7 +112,7 @@ inline bool has_sse42() {
 
 }  // namespace detail
 
-// 一次性计算（含前后折叠），语义与硬件路径一致
+// 一次性计算标准 CRC-32C（init 0xFFFFFFFF，末尾取反一次），语义与硬件路径一致
 inline uint32_t crc32c(const void* data, size_t len) {
     const auto* p = static_cast<const uint8_t*>(data);
     uint32_t crc = 0xFFFFFFFFu;
@@ -104,7 +135,7 @@ inline uint32_t crc32c(const void* data, size_t len) {
     return crc ^ 0xFFFFFFFFu;
 }
 
-// 增量计算：入参为未折叠的内部状态（crc32c() 的 0xFFFFFFFF 初值）
+// 增量计算：入参为**未取反**的原始状态（首次传 0xFFFFFFFF）
 inline uint32_t crc32c_extend(uint32_t crc, const void* data, size_t len) {
     const auto* p = static_cast<const uint8_t*>(data);
 #ifdef WAL_CRC32C_X86

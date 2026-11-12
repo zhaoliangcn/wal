@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 namespace wal {
 
@@ -39,44 +40,83 @@ Result<RedoResult> redo(WalEngine& wal, BufferPool& pool, Lsn start_lsn,
     if (start_lsn == kNullLsn || start_lsn >= end_lsn) {
         return Result<RedoResult>::Ok(std::move(res));
     }
-    const Result<std::vector<WalRecord>> recs = wal.scan(start_lsn, end_lsn);
-    if (!recs.ok()) return Result<RedoResult>::Err(recs.error());
 
-    for (const WalRecord& rec : recs.value()) {
-        const auto type = static_cast<RecordType>(rec.header.type);
-        const bool is_clr = (type == RecordType::CLR);
-        if (type != RecordType::UPDATE && type != RecordType::INSERT &&
-            type != RecordType::DELETE && !is_clr) {
-            continue;
+    // **工作集可能大于池容量。** 旧实现在整段 redo 期间从不刷页；一旦脏页
+    // 数达到 capacity，acquire_locked 会因为「所有帧都被 pin 或脏」而返回
+    // buffer pool exhausted，恢复直接失败（已运行证实 T3：capacity=4、
+    // 10 个不同页的 UPDATE）。这里按容量分批刷脏：flush_dirty 之后页变干净，
+    // 后续 acquire 可以驱逐它们。
+    //
+    // 恢复期中途刷页是正确的：这些记录本来就是从磁盘 scan 出来的，
+    // flush_dirty 仍会保证 WAL-before-page；崩溃只会让 redo 从头再重放
+    //（重放幂等），不会出现「页比日志新」。
+    const size_t flush_every = std::max<size_t>(1, pool.capacity());
+    size_t since_flush = 0;
+    auto flush_batch = [&](std::string* err) -> bool {
+        if (since_flush == 0) return true;
+        const Result<FlushResult> fr = pool.flush_dirty(wal);
+        if (!fr.ok()) {
+            *err = fr.error();
+            return false;
         }
-        ++res.scanned;
-        if (is_clr) ++res.clr_seen;
+        since_flush = 0;
+        return true;
+    };
 
-        const Result<DataChange> c = decode_data_change(rec.body);
-        if (!c.ok()) return Result<RedoResult>::Err(c.error());
-        // 非 CLR 的记录必须是等长更新，否则 undo 会留下残留字节
-        if (!is_clr) {
-            const Status v = validate_update_lengths(c.value());
-            if (!v.ok()) return Result<RedoResult>::Err(v.error());
-        }
+    // 流式重放：恢复面对的可能是整份日志，全量物化是 O(日志长度) 的内存
+    // 峰值。逐条交给本 lambda，分批刷脏由计数器控制。
+    const Result<size_t> n = wal.scan_stream(
+        start_lsn, end_lsn,
+        [&](const WalRecord& rec) -> Status {
+            const auto type = static_cast<RecordType>(rec.header.type);
+            const bool is_clr = (type == RecordType::CLR);
+            if (type != RecordType::UPDATE && type != RecordType::INSERT &&
+                type != RecordType::DELETE && !is_clr) {
+                return Status::Ok();
+            }
+            ++res.scanned;
+            if (is_clr) ++res.clr_seen;
 
-        // 幂等判据。必须先看 page_lsn 再决定是否应用。
-        // 用只读访问器而不是 fetch + 锁外裸读：后者与 apply_bytes 锁内写
-        // page_lsn 构成 data race（撕裂读），fetch 还有一次无谓的载入副作用。
-        const Result<Lsn> probe = pool.page_lsn(c.value().page_id);
-        if (!probe.ok()) return Result<RedoResult>::Err(probe.error());
+            const Result<DataChange> c = decode_data_change(rec.body);
+            if (!c.ok()) return Status::Err(c.error());
+            // 非 CLR 的记录必须是等长更新，否则 undo 会留下残留字节
+            if (!is_clr) {
+                const Status v = validate_update_lengths(c.value());
+                if (!v.ok()) return v;
+            }
 
-        if (probe.value() >= rec.header.lsn) {
-            ++res.skipped;
-            continue;
-        }
+            // 幂等判据。必须先看 page_lsn 再决定是否应用。
+            // 用只读访问器而不是 fetch + 锁外裸读：后者与 apply_bytes 锁内写
+            // page_lsn 构成 data race（撕裂读），fetch 还有一次无谓的载入
+            // 副作用。未缓存页得到 kNullLsn → 重放：这是正确的——page_lsn
+            // 不持久化（PageTrailer 的说明：LSN 回绕后盘上旧值会让判据撒谎），
+            // 而redo 从 redo_start 升序盲重放本身就是幂等的。
+            const Result<Lsn> probe = pool.page_lsn(c.value().page_id);
+            if (!probe.ok()) return Status::Err(probe.error());
 
-        // CLR 重放 before-image：它记录的是已完成的回滚动作
-        const Status st = apply_change(pool, c.value(), rec.header.lsn, is_clr);
-        if (!st.ok()) return Result<RedoResult>::Err(st.error());
-        ++res.applied;
-        if (is_clr) ++res.clr_applied;
-    }
+            if (probe.value() >= rec.header.lsn) {
+                ++res.skipped;
+                return Status::Ok();
+            }
+
+            // CLR 重放 before-image：它记录的是已完成的回滚动作
+            const Status st =
+                apply_change(pool, c.value(), rec.header.lsn, is_clr);
+            if (!st.ok()) return st;
+            ++res.applied;
+            if (is_clr) ++res.clr_applied;
+
+            if (++since_flush >= flush_every) {
+                std::string err;
+                if (!flush_batch(&err)) return Status::Err(err);
+            }
+            return Status::Ok();
+        });
+    if (!n.ok()) return Result<RedoResult>::Err(n.error());
+
+    // 收尾刷盘：恢复结束时页必须已落盘
+    std::string err;
+    if (!flush_batch(&err)) return Result<RedoResult>::Err(err);
     return Result<RedoResult>::Ok(std::move(res));
 }
 
@@ -88,6 +128,11 @@ Result<size_t> undo_transaction(WalEngine& wal, BufferPool& pool,
     Lsn undo_next = kNullLsn;
     size_t undone = 0;
     size_t clrs = 0;
+    // Undo 的工作集同样可能超过池容量（一个事务改过的页数 > 帧数）。
+    // 与 redo 一样按容量分批刷脏，否则 acquire_locked 会在回滚中途报
+    // buffer pool exhausted，运行时 abort 失败、恢复期 Undo 失败。
+    const size_t flush_every = std::max<size_t>(1, pool.capacity());
+    size_t since_flush = 0;
     // 该事务最后一条「已写入」的记录。ABORT 的 prev_lsn 要指向它，
     // 而不是回滚前的 last_lsn——因为回滚期间已经追加了若干 CLR。
     Lsn tail = last_lsn;
@@ -151,6 +196,12 @@ Result<size_t> undo_transaction(WalEngine& wal, BufferPool& pool,
         if (!st.ok()) return Result<size_t>::Err(st.error());
         ++undone;
 
+        if (++since_flush >= flush_every) {
+            const Result<FlushResult> fr = pool.flush_dirty(wal);
+            if (!fr.ok()) return Result<size_t>::Err(fr.error());
+            since_flush = 0;
+        }
+
         cur = undo_next;
     }
 
@@ -159,45 +210,137 @@ Result<size_t> undo_transaction(WalEngine& wal, BufferPool& pool,
     return Result<size_t>::Ok(undone);
 }
 
+namespace {
+
+// Undo 队列的一项：一条**待回滚**的原始数据记录。
+// body 保留原样——CLR 会带上同一个 body（重放时解出 before-image）。
+struct UndoItem {
+    Lsn lsn;          // 原记录的 LSN（全局排序键）
+    uint64_t txn_id;
+    Lsn prev_lsn;     // 原记录的 prev_lsn（= CLR 的 undo_next_lsn）
+    std::vector<std::byte> body;
+};
+
+// 沿单个事务的 prev_lsn 链收集全部待回滚记录（不应用、不写 CLR）。
+// 与 undo_transaction(skip_past_clr=true) 的遍历规则一致：
+//   · CLR → 跳到它的 undo_next_lsn（prev_lsn 复用）
+//   · BEGIN / 检查点 → 空动作，按 prev_lsn 继续
+//   · COMMIT / ABORT / 记录缺失 → 报错
+Result<std::vector<UndoItem>> collect_undo_chain(WalEngine& wal,
+                                                 uint64_t txn_id,
+                                                 Lsn last_lsn) {
+    std::vector<UndoItem> items;
+    Lsn cur = last_lsn;
+    while (cur != kNullLsn) {
+        const Result<std::vector<WalRecord>> one = wal.scan(cur, cur + 1);
+        if (!one.ok()) return Result<std::vector<UndoItem>>::Err(one.error());
+        if (one.value().empty()) {
+            return Result<std::vector<UndoItem>>::Err(
+                "undo: record missing at lsn " + std::to_string(cur) +
+                " (txn " + std::to_string(txn_id) + ")");
+        }
+        const WalRecord& rec = one.value()[0];
+        const auto type = static_cast<RecordType>(rec.header.type);
+        if (type == RecordType::CLR) {
+            cur = rec.header.prev_lsn;   // undo_next_lsn
+            continue;
+        }
+        if (type == RecordType::COMMIT || type == RecordType::ABORT) {
+            return Result<std::vector<UndoItem>>::Err(
+                "undo: txn " + std::to_string(txn_id) +
+                " reached COMMIT/ABORT at lsn " + std::to_string(cur));
+        }
+        if (type == RecordType::BEGIN ||
+            type == RecordType::CHECKPOINT_BEGIN ||
+            type == RecordType::CHECKPOINT_END) {
+            cur = rec.header.prev_lsn;
+            continue;
+        }
+        UndoItem it;
+        it.lsn = rec.header.lsn;
+        it.txn_id = txn_id;
+        it.prev_lsn = rec.header.prev_lsn;
+        it.body = rec.body;
+        items.push_back(std::move(it));
+        cur = rec.header.prev_lsn;
+    }
+    return Result<std::vector<UndoItem>>::Ok(std::move(items));
+}
+
+}  // namespace
+
 Result<UndoResult> undo(WalEngine& wal, BufferPool& pool,
                         const AnalysisResult& analysis) {
     UndoResult res;
 
-    // 按 last_lsn 降序处理（max-recLSN 起步，倒着走），使同一事务的
-    // 逆操作顺序与原操作顺序相反——这是 ARIES Undo 的标准顺序。
-    std::vector<std::pair<Lsn, uint64_t>> victims;
-    victims.reserve(analysis.active_txns.size());
+    // **所有loser的回滚动作按全局 LSN 降序交错执行**（ARIES 标准 Undo 顺序），
+    // 不再「逐个事务完整回滚」。原因（M7）：两个未提交事务写过同一字节时，
+    // 逐个回滚会把时序压扁——T1 的记录 (10, X→Y) 与 T2 的记录 (20, Y→Z)、
+    // T1 的 (30, Z→W) 若按「T1 整链、再 T2」回滚，最终值是 T2 的
+    // before-image Y；按全局降序回滚则得到 X——即最早那条 loser 更新之前
+    // 的状态，与「把 loser 的改动从历史里减掉」的语义一致。
+    //
+    // 残余约束（无法由实现消除）：无锁事务（构造时不传 LockManager）与
+    // **已提交**事务写过同一字节时，loser 的 before-image 仍会覆盖 winner
+    // 的值——严格 2PL 下不存在这种交错，全局排序救不了「读到的就是脏值」。
+    // 见 transaction.h：无锁模式仅供单线程 / 区间不相交场景。
+    std::vector<UndoItem> queue;
     for (const auto& kv : analysis.active_txns) {
-        if (!kv.second.finished() && kv.second.last_lsn != kNullLsn) {
-            victims.emplace_back(kv.second.last_lsn, kv.first);
-        }
+        if (kv.second.finished() || kv.second.last_lsn == kNullLsn) continue;
+        const Result<std::vector<UndoItem>> chain =
+            collect_undo_chain(wal, kv.first, kv.second.last_lsn);
+        if (!chain.ok()) return Result<UndoResult>::Err(chain.error());
+        queue.insert(queue.end(), chain.value().begin(), chain.value().end());
     }
-    std::sort(victims.begin(), victims.end(),
-              [](const std::pair<Lsn, uint64_t>& a,
-                 const std::pair<Lsn, uint64_t>& b) { return a.first > b.first; });
+    std::sort(queue.begin(), queue.end(),
+              [](const UndoItem& a, const UndoItem& b) { return a.lsn > b.lsn; });
 
-    // 先回滚全部事务，再统一写 ABORT。ABORT 的 prev_lsn 必须指向该事务
-    // 回滚后的最后一条日志（最后一条 CLR），否则链校验会把这次正常回滚
-    // 误报成「链断裂」。
+    // Undo 的工作集同样可能超过池容量。与 redo 一样按容量分批刷脏。
+    const size_t flush_every = std::max<size_t>(1, pool.capacity());
+    size_t since_flush = 0;
+
+    // 每个事务「最后一条 CLR」的 LSN（ABORT 的 prev_lsn 依据，见下）。
     std::unordered_map<uint64_t, Lsn> tail_by_txn;
 
-    for (const auto& v : victims) {
-        size_t clrs = 0;
-        Lsn tail = kNullLsn;
-        const Result<size_t> n =
-            undo_transaction(wal, pool, v.second, v.first, &clrs, &tail,
-                             /*skip_past_clr=*/true);
-        if (!n.ok()) return Result<UndoResult>::Err(n.error());
-        res.records_undone += n.value();
-        res.clrs_written += clrs;
-        tail_by_txn[v.second] = tail;
+    // 全局降序逐条：先写 CLR（WAL-before-page 由 apply_change→flush_dirty
+    // 的顺序自动保证），再应用 before-image。
+    for (const UndoItem& item : queue) {
+        const Result<DataChange> c = decode_data_change(item.body);
+        if (!c.ok()) return Result<UndoResult>::Err(c.error());
+        const Status v = validate_update_lengths(c.value());
+        if (!v.ok()) return Result<UndoResult>::Err(v.error());
+
+        const Result<Lsn> clr =
+            wal.append(RecordType::CLR, item.txn_id, item.prev_lsn, item.body);
+        if (!clr.ok()) return Result<UndoResult>::Err(clr.error());
+        ++res.clrs_written;
+
+        const Status st =
+            apply_change(pool, c.value(), clr.value(), /*undo_action=*/true);
+        if (!st.ok()) return Result<UndoResult>::Err(st.error());
+        ++res.records_undone;
+
+        // tail_by_txn 语义见下方 ABORT 注释：该事务「最后一条 CLR」的 LSN。
+        // 全局交错下它不一定是刚写的这条，取 max 才是对的。
+        Lsn& tail = tail_by_txn[item.txn_id];
+        if (tail == kNullLsn || clr.value() > tail) tail = clr.value();
+
+        if (++since_flush >= flush_every) {
+            const Result<FlushResult> fr = pool.flush_dirty(wal);
+            if (!fr.ok()) return Result<UndoResult>::Err(fr.error());
+            since_flush = 0;
+        }
     }
 
+    // ABORT 的 prev_lsn 必须指向该事务**自己的**最后一条日志（最后一条
+    // CLR；没有 CLR 则为原 last_lsn），否则链校验会把这次正常回滚误报成
+    // 「链断裂」。
     for (const auto& kv : analysis.active_txns) {
         if (kv.second.finished()) continue;
         const auto it = tail_by_txn.find(kv.first);
-        const Lsn prev = (it == tail_by_txn.end()) ? kv.second.last_lsn
-                                                   : it->second;
+        const Lsn prev = (it == tail_by_txn.end() || it->second == kNullLsn)
+                             ? kv.second.last_lsn
+                             : it->second;
         const Result<Lsn> ab = wal.append(RecordType::ABORT, kv.first, prev, {});
         if (!ab.ok()) return Result<UndoResult>::Err(ab.error());
         res.abort_lsns.push_back(ab.value());

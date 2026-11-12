@@ -59,7 +59,12 @@ struct Page {
 class PageStore {
 public:
     virtual ~PageStore() = default;
+    // 读入一页。页从未写盘（文件尾部之外）时返回零页。
+    // 载体存在但校验失败（撕裂页 / 位翻转）时必须返回错误——静默补零会把
+    // 撕裂页当成「新页」，已提交数据从此不可见。
     virtual Status read(PageId id, std::vector<std::byte>& out) = 0;
+    // 原子性由调用方保证（write + sync 两步）；sync 成功前数据不得视为
+    // 已持久化。
     virtual Status write(PageId id, const std::vector<std::byte>& data) = 0;
     // 把此前 write 的数据强制落到稳定存储。
     //
@@ -72,7 +77,31 @@ public:
     virtual Status sync() = 0;
 };
 
-// 固定大小页的文件存储：第 id 页位于偏移 id * kPageSize。
+// 页文件槽位布局：每页占 kPageSlotSize 字节 = 页数据 + 尾块。
+//
+// 尾块对整页做 CRC-32C 校验——这是「页级撕裂可检测」的实现：崩溃发生在
+// 4KB 页写中途会留下校验不过的槽位，读取时显式报错，而不是静默补零
+//（补零等于把半新半旧的页当成空白页，已提交数据从此不可见）。
+//
+// **刻意不持久化 page_lsn**：page_lsn 只在分配它的那次 WAL 生命周期内有
+// 意义。truncate 会把 LSN 空间回绕（分配器重置到 file_end+1），盘上的旧
+// page_lsn 与新纪元的 LSN 无法区分——redo 的幂等判据会把新纪元 LSN 较小的
+// 已提交改动错误跳过（静默丢页更新）。所以 page_lsn 始终是内存状态，
+// 重启后 redo 从 redo_start 盲重放（等长更新幂等，本来即正确）。
+#pragma pack(push, 1)
+struct PageTrailer {
+    uint32_t magic;      // kPageTrailerMagic ("PGTR")
+    uint32_t crc32c;     // 覆盖页数据，标准 CRC-32C
+    uint64_t reserved;   // 恒为 0，留给将来的页级元数据
+};
+#pragma pack(pop)
+static_assert(sizeof(PageTrailer) == 16, "page trailer size must be 16");
+
+constexpr uint32_t kPageTrailerMagic = 0x50475452u;  // "PGTR"
+constexpr uint32_t kPageSlotSize =
+    kPageSize + static_cast<uint32_t>(sizeof(PageTrailer));
+
+// 固定大小页的文件存储：第 id 页的槽位位于偏移 id * kPageSlotSize。
 class FilePageStore : public PageStore {
 public:
     explicit FilePageStore(std::string path);
@@ -97,6 +126,11 @@ struct BufferPoolOptions {
 
 // 刷盘结果。recLSNs 是本次刷盘中「需要 redo」的页及其 recLSN，
 // 即 DPT 的内容——ARIES Analysis 靠它确定 redo 起点。
+//
+// **只在 Ok() 时整体可信**：多轮循环里每一轮写盘成功后都会累加进 rec_lsns，
+// 但中途任一轮失败会以 Err 整体返回（错误路径的 Result 不携带值）。若将来
+// 有调用方依赖它做增量 DPT 上报，必须先把失败路径改成「保留已写轮次的部分
+// 结果」——当前所有调用方只看 ok 与否，无正确性影响。
 struct FlushResult {
     size_t pages_written{0};
     std::map<PageId, Lsn> rec_lsns;
@@ -129,6 +163,10 @@ public:
     // 标记页为脏。lsn 是本次更新对应的日志 LSN，将成为新的 page_lsn。
     // 从干净变脏时同时捕获 rec_lsn（若尚未捕获）。
     //
+    // 页不在缓存时会按需载入（与 apply_bytes 相同）；容量不足时驱逐干净页。
+    // 不再要求调用方先 pin——DELETE 的 after-image 为空，redo 时页往往
+    // 根本没被载入过。
+    //
     // 保留给「只标脏、不改内容」的特例（DELETE 的 after-image 为空）。
     // 改页内容请用 apply_bytes——它把「取页 → 改 → 标脏」收进同一次临界区。
     Status mark_dirty(PageId id, Lsn lsn);
@@ -145,10 +183,21 @@ public:
     Status apply_bytes(PageId id, uint32_t offset,
                        const std::byte* img, size_t len, Lsn lsn);
 
-    // 只读访问器：页在缓存中返回其 page_lsn，不在缓存返回 kNullLsn
-    // （与「新从盘载入的页 page_lsn 恒为 kNullLsn」语义等价，因为
-    //  page_lsn 本就不持久化）。替代「fetch 后锁外裸读」的用法。
+    // 只读访问器：页在缓存中返回其内存 page_lsn；不在缓存返回 kNullLsn。
+    // page_lsn **不持久化**（理由见 PageTrailer：LSN 空间回绕后盘上的旧值
+    // 会让 redo 幂等判据撒谎）；重启后 redo 从 redo_start 盲重放，等长更新
+    // 幂等，正确性不依赖持久化的 page_lsn。
     Result<Lsn> page_lsn(PageId id) const;
+
+    // LSN 空间回绕（truncate 后分配器重置）之后调用：清空所有**干净**页的
+    // page_lsn / rec_lsn。旧值属于已回绕的 LSN 纪元：留着它会让下一次
+    // flush_dirty 去等一个「新纪元要写很多条记录才能到达」的水位（过度
+    // 等待甚至看似挂死），并让 redo 幂等判据在新旧纪元间张冠李戴。
+    //
+    // **脏页不得存在**：脏页的 page_lsn 是 WAL-before-page 的依据，清掉它
+    // 等于允许「无日志写页」。有脏页时返回错误——调用方必须先 flush_dirty
+    // （truncate_wal 包装函数已保证这一点）。
+    Status handle_lsn_rewind();
 
     // 刷全部脏页。**WAL-before-page 在此被结构性强制**：
     // 任何 page_lsn > wal.durable_lsn() 的页都会先把 WAL 刷到该 LSN，

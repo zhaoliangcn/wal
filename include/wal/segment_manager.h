@@ -6,6 +6,7 @@
 // 供 read_range / truncate 定位。
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,7 @@
 #include "wal/dir_lock.h"
 #include "wal/format.h"
 #include "wal/lsn.h"
+#include "wal/manifest.h"
 #include "wal/result.h"
 #include "wal/seg_index.h"
 
@@ -51,6 +53,15 @@ public:
     // 读出 [start, end) LSN 范围内所有记录（按 LSN 升序）。
     // 段目录覆盖范围内若有段文件缺失，返回错误。
     Result<std::vector<WalRecord>> read_range(Lsn start, Lsn end) const;
+
+    // read_range 的流式版本：逐条把记录交给 sink，不物化整个区间。
+    // 恢复路径（analysis / redo / find_last_checkpoint）必须用它——它们面对
+    // 的可能是整份日志，全量物化是 O(日志长度) 的内存峰值，大 WAL 下是
+    // OOM 风险。sink 返回非 Ok 即中止迭代并把错误向上传播。
+    // 返回成功交付的记录数。
+    using RecordSink = std::function<Status(const WalRecord&)>;
+    Result<size_t> read_range_stream(Lsn start, Lsn end,
+                                     const RecordSink& sink) const;
 
     // 截断：移除所有 lsn >= 给定值的记录。
     // 完全落在范围内的整段会被删除；跨越段边界时截断边界段的尾部。
@@ -89,6 +100,11 @@ private:
     // 段目录中「无此段」的哨兵
     // 用清单重写已关闭段的条目（自愈 / 截断后）。调用方须持有 mutex_。
     void rewrite_manifest_locked();
+    // 把给定条目原子地重写进清单。失败返回 Err（并标记 manifest_broken_），
+    // 调用方**必须**在失败时放弃删除段文件：清单都没写对就删文件，会让
+    // 下次 open 看到「清单缺段 / 目录多段」的不一致状态。
+    Status write_manifest_entries_locked(
+        const std::vector<ManifestEntry>& entries);
     // 当前段在 segments_ 中的下标；不存在返回 kNoSegment（调用方须持有 mutex_）
     size_t current_index_locked() const;
     // 取出某历史段的稀疏索引（懒载入 + 缓存）。返回空表示无索引，

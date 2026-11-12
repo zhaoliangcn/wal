@@ -4,16 +4,20 @@
 //   1. WAL-before-page 的**顺序**：日志先写、页才动。调用方无别的路径。
 //   2. commit 返回时 COMMIT 已持久化 —— 否则「提交成功」是谎言
 //   3. abort 真的把 before-image 恢复回去，且日志留下 CLR + ABORT
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "wal/checkpoint.h"
 #include "wal/analysis.h"
 #include "wal/buffer_pool.h"
+#include "wal/fault_injector.h"
 #include "wal/data_record.h"
 #include "wal/redo.h"
 #include "wal/transaction.h"
@@ -454,6 +458,191 @@ void test_real_uncommitted_undo(const std::string& base) {
 //   · 保留水位被一个不存在的活跃事务拉住 → WAL 永远不能回收
 //   · 一个永不消失的僵尸事务会让每次恢复都尝试回滚它，而它的日志可能
 //     已经被 truncate 掉了
+
+// ---- 注入式 pending 状态机测试（需 ENABLE_FAULT_INJECTOR=ON）-------------
+//
+// 用 FaultInjector 的「非致命 sync 失败」走真实 fsync 失败的错误路径
+//（写线程存活），闭环验证 kCommitPending / kAbortPending 的幂等重试：
+// 重试**只重 flush**，绝不能再追加一条终态记录——那会让 Analysis 把
+// 「ABORT 之后的 CLR」判成链断裂，整份 WAL 拒绝恢复。
+
+// 统计日志里某事务某类型记录的条数（只看已持久化到段文件的部分）。
+int count_records(WalEngine& wal, uint64_t txn_id, RecordType type) {
+    int n = 0;
+    const auto recs = wal.scan(1, wal.next_lsn());
+    if (!recs.ok()) return -1;
+    for (const WalRecord& r : recs.value()) {
+        if (r.header.txn_id == txn_id &&
+            static_cast<RecordType>(r.header.type) == type) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+// 推进 durable 水位：追加一条 NOP 并**有界重试**等它落盘。
+//
+// fsync 失败后 error_lsn_ 会锁住所有 flush 等待者，直到出现一个成功的
+// 写入批次。注意 wait_durable 的语义是「先看 durable、再看 error」：
+// 在途批次尚未完成时，flush 会立即用**陈旧错误**返回 Err 而不是等下去
+// ——所以解除锁存本质上是一个重试循环，这正是文档化的重试语义。
+Status flush_until_ok(WalEngine& wal, Lsn lsn, const char* what) {
+    for (int i = 0; i < 2000; ++i) {
+        if (wal.flush(lsn).ok()) return Status::Ok();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return Status::Err(std::string(what) + ": flush did not converge");
+}
+
+void advance_durable(WalEngine& wal) {
+    const auto nop = wal.append(RecordType::NOP, 0, kNullLsn, {});
+    CHECK(nop.ok());
+    const Status st = flush_until_ok(wal, nop.value(), "advance_durable");
+    CHECK_MSG(st.ok(), ("NOP 批次迟迟未落盘（错误锁存未按预期解除）: " +
+                        (st.ok() ? std::string() : st.error())).c_str());
+}
+
+#ifdef FAULT_INJECTOR
+// T-inject-1: commit 的 flush 失败 → kCommitPending → 重试只重 flush
+void test_commit_pending_retry(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_commit_retry");
+
+    auto tid = allocate_txn_id();
+    CHECK(tid.ok());
+    Transaction txn(*f.wal, *f.pool, tid.value());
+    CHECK(txn.begin().ok());
+    CHECK(txn.update(1, 0, "aaaa", 4, "bbbb").ok());
+    // update 记录先落盘，保证后面注入的失败恰好砸在 COMMIT 批次上
+    CHECK(f.wal->flush(txn.last_lsn()).ok());
+
+    FaultInjector::fail_syncs();
+    const Status st1 = txn.commit();
+    CHECK_MSG(!st1.ok(), "注入的 fsync 失败应让 commit 返回错误");
+    CHECK_MSG(txn.state() == TxnRunState::kCommitPending,
+              "COMMIT 已追加但未持久化：事务应停在 kCommitPending");
+    FaultInjector::disarm_syncs();
+
+    CHECK_MSG(count_records(*f.wal, tid.value(), RecordType::COMMIT) == 1,
+              "失败后日志里应恰有 1 条 COMMIT");
+
+    // 重试 1：错误锁存期内的重试应报错（组提交语义），且**不追加**第二条
+    const Status st2 = txn.commit();
+    CHECK_MSG(!st2.ok(), "错误锁存未解除前的重试应继续报错");
+    CHECK_MSG(txn.state() == TxnRunState::kCommitPending,
+              "重试失败不得改变状态");
+    CHECK_MSG(count_records(*f.wal, tid.value(), RecordType::COMMIT) == 1,
+              "幂等闸门：重试绝不能追加第二条 COMMIT");
+
+    // 解除锁存后重试 2：只重 flush，循环重试直到收敛（文档化语义）
+    advance_durable(*f.wal);
+    Status st3 = Status::Err("not attempted");
+    for (int i = 0; i < 2000; ++i) {
+        st3 = txn.commit();
+        if (st3.ok()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK_MSG(st3.ok(), ("水位推进后的重试应最终成功: " +
+                         (st3.ok() ? std::string() : st3.error())).c_str());
+    CHECK_MSG(txn.state() == TxnRunState::kCommitted, "重试成功后应为 kCommitted");
+    CHECK_MSG(count_records(*f.wal, tid.value(), RecordType::COMMIT) == 1,
+              "重试成功后日志里仍应只有 1 条 COMMIT");
+
+    // 已提交事务不得留在活跃事务表
+    CHECK_MSG(f.wal->txn_registry().snapshot().count(tid.value()) == 0,
+              "commit 成功后应从 ATT 注销");
+}
+
+// T-inject-2: abort 的 flush 失败 → kAbortPending → 重试只重 flush
+void test_abort_pending_retry(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_abort_retry");
+
+    auto tid = allocate_txn_id();
+    CHECK(tid.ok());
+    Transaction txn(*f.wal, *f.pool, tid.value());
+    CHECK(txn.begin().ok());
+    CHECK(txn.update(1, 0, "orig", 4, "mod1").ok());
+    CHECK(f.wal->flush(txn.last_lsn()).ok());
+
+    FaultInjector::fail_syncs();
+    const Status st1 = txn.abort();
+    CHECK_MSG(!st1.ok(), "注入的 fsync 失败应让 abort 返回错误");
+    CHECK_MSG(txn.state() == TxnRunState::kAbortPending,
+              "ABORT 已追加但未持久化：事务应停在 kAbortPending");
+    FaultInjector::disarm_syncs();
+
+    CHECK_MSG(count_records(*f.wal, tid.value(), RecordType::ABORT) == 1,
+              "失败后日志里应恰有 1 条 ABORT");
+    // 关键旧缺陷断言：失败后的重试若重走回滚，会在 ABORT 之后追加 CLR
+    // + 第二条 ABORT——Analysis 会判链断裂并拒绝恢复整份 WAL。
+
+    // 错误锁存期内的重试：无论单次返回 Ok 还是 Err（与写线程批次完成
+    // 时机竞态），**绝不能追加第二条记录、不能重走回滚**——这才是要锁住
+    // 的回归点。状态要么停在 kAbortPending，要么已被成功收尾。
+    (void)txn.abort();
+    CHECK_MSG(txn.state() == TxnRunState::kAbortPending ||
+                  txn.state() == TxnRunState::kAborted,
+              "重试不得把状态退回 running");
+    CHECK_MSG(count_records(*f.wal, tid.value(), RecordType::ABORT) == 1,
+              "幂等闸门：重试绝不能追加第二条 ABORT");
+    CHECK_MSG(count_records(*f.wal, tid.value(), RecordType::CLR) == 1,
+              "重试不得再写 CLR（ABORT 之后的 CLR = 链断裂）");
+
+    advance_durable(*f.wal);
+    // 前面的重试可能已经把事务收尾成功（与写线程批次完成时机竞态）；
+    // 只有仍停在 kAbortPending 时才需要继续重试。
+    Status st3 = (txn.state() == TxnRunState::kAborted)
+                     ? Status::Ok()
+                     : Status::Err("not attempted");
+    for (int i = 0; i < 2000 && txn.state() != TxnRunState::kAborted; ++i) {
+        st3 = txn.abort();
+        if (st3.ok()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK_MSG(st3.ok() && txn.state() == TxnRunState::kAborted,
+              ("水位推进后的重试应最终成功: " +
+               (st3.ok() ? std::string() : st3.error())).c_str());
+    CHECK_MSG(txn.state() == TxnRunState::kAborted, "重试成功后应为 kAborted");
+    CHECK_MSG(count_records(*f.wal, tid.value(), RecordType::ABORT) == 1,
+              "重试成功后日志里仍应只有 1 条 ABORT");
+    CHECK_MSG(count_records(*f.wal, tid.value(), RecordType::CLR) == 1,
+              "成功后也不应出现第二条 CLR");
+    CHECK_MSG(read_page(*f.pool, 1, 0, 4) == "orig", "回滚应已恢复旧值");
+
+    // 日志链完整（下一次恢复能解析 CLR + ABORT 的交错链）
+    CHECK_MSG(verify_txn_chains(*f.wal, 1, f.wal->next_lsn()).ok(),
+              "pending 重试后的日志链必须完整");
+    CHECK_MSG(f.wal->txn_registry().snapshot().count(tid.value()) == 0,
+              "abort 成功后应从 ATT 注销");
+}
+
+// T-inject-3: kCommitPending 的事务调 abort() 必须被拒绝
+// （再写 CLR 会让 Analysis 看到「已注销事务的后续记录」）
+void test_abort_rejected_while_commit_pending(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_abort_reject");
+
+    auto tid = allocate_txn_id();
+    Transaction txn(*f.wal, *f.pool, tid.value());
+    CHECK(txn.begin().ok());
+    CHECK(txn.update(1, 0, "aaaa", 4, "bbbb").ok());
+    CHECK(f.wal->flush(txn.last_lsn()).ok());
+
+    FaultInjector::fail_syncs();
+    CHECK(!txn.commit().ok());
+    CHECK(txn.state() == TxnRunState::kCommitPending);
+    FaultInjector::disarm_syncs();
+
+    const Status st = txn.abort();
+    CHECK_MSG(!st.ok(), "kCommitPending 时 abort 必须被拒绝");
+    CHECK_MSG(count_records(*f.wal, tid.value(), RecordType::CLR) == 0,
+              "被拒绝的 abort 不得写任何 CLR");
+    advance_durable(*f.wal);
+    CHECK(txn.commit().ok());
+}
+#endif  // FAULT_INJECTOR
+
 void test_registry_lifecycle(const std::string& base) {
     {
         Fixture f;
@@ -591,6 +780,12 @@ int main(int argc, char** argv) {
         {"crash_recovery_via_analysis", test_crash_recovery_via_analysis},
         {"real_uncommitted_undo", test_real_uncommitted_undo},
         {"registry_lifecycle", test_registry_lifecycle},
+#ifdef FAULT_INJECTOR
+        {"commit_pending_retry", test_commit_pending_retry},
+        {"abort_pending_retry", test_abort_pending_retry},
+        {"abort_rejected_while_commit_pending",
+         test_abort_rejected_while_commit_pending},
+#endif
     };
 
     for (const Case& c : cases) {

@@ -40,18 +40,40 @@ namespace wal {
 // 序列化格式（CHECKPOINT_END 的 body）：
 //
 //   magic       uint32  'CKP1'
-//   version     uint32
+//   version     uint32  当前 2（见下）
 //   begin_lsn   uint64  对应的 CHECKPOINT_BEGIN 的 LSN
 //   n_txn       uint32
 //   n_pages     uint32
-//   ATT 条目 × n_txn     : txn_id u64, first_lsn u64, last_lsn u64, status u8
+//   ATT 条目 × n_txn     : txn_id u64, first_lsn u64, last_lsn u64,
+//                          commit_lsn u64, status u8      —— 每条 33 字节
 //   DPT 条目 × n_pages   : page_id u64, rec_lsn u64
+//
+// ATT 条目显式持久化 `commit_lsn`（此前只存 25 字节、丢掉这个字段）。
+// 约束：**只有「快照时刻仍未结束」的事务才允许以 kActive 身份进入 ATT**，
+// 且此时 commit_lsn 必须是 kNullLsn。真正的终态记录（COMMIT/ABORT）由
+// Analysis 在增量区间里看到并推进；检查点只描述快照那一刻的活跃集合。
+// 编解码两端都对这条约束做校验：active 却带非空 commit_lsn 的条目是自相
+// 矛盾的（要么它此刻不该活跃，要么它根本没有 COMMIT），恢复无法判断该
+// Undo 还是该保留，只能拒绝。
+//
+// 格式版本选择：`kCheckpointVersion = 2`（而不是重新编号为 1）。
+// 检查点 body 是自带 version 字段的独立落盘格式，条目从 25 → 33 字节是
+// 实实在在的 wire-format 变化；保留「2」可以明确区分「旧的 25 字节 ATT」
+// （version 1，必然拒绝）与「新的 33 字节点条被截断」（version 2，长度
+// 校验报错）。若压成 1，两种损坏会落在同一个错误分支里，负向用例无法
+// 分别断言（见 tests_verify 的 ckpt_att_negative_cases）。
 //
 // ATT 按 txn_id 排序、DPT 按 page_id 排序：同样的状态必须序列化成同样的
 // 字节，否则同一个检查点的 body 会因遍历顺序不同而变化，CRC 与幂等性
 // 都无从谈起。
 constexpr uint32_t kCheckpointMagic = 0x3150'4B43u;   // 'CKP1' 小端
-constexpr uint32_t kCheckpointVersion = 1;
+constexpr uint32_t kCheckpointVersion = 2;
+// ATT 条目长度：txn_id(8) + first_lsn(8) + last_lsn(8) + commit_lsn(8) + status(1)
+constexpr size_t kCheckpointAttEntrySize = 33;
+// DPT 条目长度：page_id(8) + rec_lsn(8)
+constexpr size_t kCheckpointDptEntrySize = 16;
+// body 头部长度：magic(4) + version(4) + begin_lsn(8) + n_txn(4) + n_pages(4)
+constexpr size_t kCheckpointHeaderSize = 24;
 
 struct CheckpointData {
     Lsn begin_lsn{kNullLsn};                          // CHECKPOINT_BEGIN 的 LSN
@@ -78,6 +100,14 @@ DirtyPageTable collect_dpt(const BufferPool& pool);
 //
 // 为什么必须是回调而不是一个已经算好的 map：ATT 的采集点必须晚于
 // CHECKPOINT_BEGIN 的 LSN。理由见 `create_checkpoint` 的说明。
+//
+// ⚠️ **死锁警示**：`create_checkpoint` 在持有 `append_gate` **独占锁**的
+// 临界区内调用本回调。provider 内部绝不能再对 `TxnRegistry::append_gate`
+// 加锁——尤其不能调 `txn_registry().snapshot()`（它对同一把 shared_mutex
+// 加独占锁，同线程重入是未定义行为，MSVC/MSVC STL 下直接死锁）。
+// 生产路径请用两参数重载（内部传 `snapshot_locked()`，不加锁）；
+// 自定义 provider 请像它一样只做无锁读取，或先在闸门外取好快照再传
+// 显式 ATT 重载。
 using AttProvider =
     std::function<std::map<uint64_t, TxnState>(WalEngine&)>;
 
@@ -209,9 +239,13 @@ Result<CheckpointData> find_last_checkpoint(WalEngine& wal, Lsn end_lsn,
 
 // 完整的恢复流程：Analysis → Redo → Undo。
 //
-// 从最后一条检查点开始（没有则从 1），重建 ATT 与 DPT，重放到崩溃点，
-// 然后回滚所有未提交事务。**这才是跨重启可用的恢复**——
-// 直接调 analyze(1, end) 得到的 DPT 是空的，redo 起点无从谈起。
+// 从最后一条检查点开始，重建 ATT 与 DPT，重放到崩溃点，然后回滚所有未提交
+// 事务。**这才是跨重启可用的恢复**——直接调 analyze(1, end) 得到的 DPT 是
+// 空的，redo 起点无从谈起。
+//
+// **没有检查点时本函数显式失败**（不会「从 1 开始全量重放」）：redo 起点
+// 无法安全确定，空 DPT 会让 redo 变成 no-op、静默丢掉已提交数据。调用方
+// 要么先建检查点，要么自己显式选择从 1 重放。
 struct RecoveryReport {
     Lsn analysis_start{kNullLsn};
     bool used_checkpoint{false};
@@ -223,7 +257,22 @@ struct RecoveryReport {
 };
 Result<RecoveryReport> recover(WalEngine& wal, BufferPool& pool);
 
+// 截断 WAL 并同步处理页缓存——**这是调用方应该使用的入口**，不要直接调
+// `WalEngine::truncate`。截断会把 LSN 空间回绕（分配器重置到 file_end+1），
+// 页缓存里遗留的 page_lsn / rec_lsn 属于已回绕的纪元：留着它们，下一次
+// flush_dirty 会去等一个「新纪元要写很多条记录才能到达」的水位（过度等待，
+// 极端时看似挂死），redo 幂等判据也会在新旧纪元间张冠李戴。
+//
+// 顺序：先把脏页全部落盘（此刻 WAL 完整，WAL-before-page 可满足）→
+// 截断 → 清空干净页的旧纪元元数据（BufferPool::handle_lsn_rewind）。
+Status truncate_wal(WalEngine& wal, BufferPool& pool, Lsn lsn);
+
 // 四维截断的最小实现：只考虑「检查点 redo 起点」与「活跃事务 first_lsn」。
+//
+// ⚠️ **返回值是「头部回收」水位，配 discard_before 使用**——它是「检查点
+// 之前不再需要的日志」的下界。**不要**把它传给 truncate()（尾部截断，
+// 移除 lsn >= 水位的一切）：redo 起点 <= 检查点记录，照着截会把检查点
+// 自己和全部 redo 日志删光，重启后无从恢复。
 //
 // **这是有意的部分实现**。复制侧（shipper）与备份侧的截断水位未知，
 // 返回值只能保证「不截断掉本进程仍需要的日志」——对于同一目录单进程使用

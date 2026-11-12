@@ -395,6 +395,64 @@ void test_seeded_analysis_survives_begin_before_range(
 
 }  // namespace
 
+
+// A9: 流式扫描与全量物化结果一致（跨段）
+//
+// 恢复路径已全部改用 scan_stream——它的正确性基准就是旧的 read_range：
+// 两者的记录集合、顺序、内容必须逐条一致，尤其在跨段 + 历史段索引参与
+// 定位的场景下。
+void test_stream_scan_matches_read_range(const std::string& dir) {
+    std::filesystem::remove_all(dir);
+    {
+        WalEngine e({dir, 8192});   // 小段容量，强制多次滚动
+        CHECK(e.open().ok());
+        for (uint64_t id = 1; id <= 8; ++id) {
+            CHECK(write_txn(e, id, 6, true) != kNullLsn);
+        }
+        // 再加一个未提交事务，制造段尾活跃内容
+        CHECK(write_txn(e, 99, 2, false) != kNullLsn);
+    }
+    WalEngine e({dir, 8192});
+    CHECK(e.open().ok());
+
+    const auto full = e.scan(1, e.next_lsn());
+    CHECK_MSG(full.ok(), "全量 scan 应成功");
+
+    std::vector<WalRecord> streamed;
+    size_t delivered = 0;
+    const Result<size_t> n = e.scan_stream(
+        1, e.next_lsn(),
+        [&](const WalRecord& r) {
+            streamed.push_back(r);
+            return Status::Ok();
+        });
+    CHECK_MSG(n.ok(), "流式 scan 应成功");
+    CHECK_MSG(n.ok() && n.value() == streamed.size(),
+              "交付计数应等于收集到的记录数");
+    CHECK_MSG(streamed.size() == full.value().size(),
+              ("流式与全量记录数不一致: " + std::to_string(streamed.size()) +
+               " vs " + std::to_string(full.value().size())).c_str());
+    for (size_t i = 0; i < streamed.size() && i < full.value().size(); ++i) {
+        CHECK_MSG(streamed[i].header.lsn == full.value()[i].header.lsn &&
+                      streamed[i].header.type == full.value()[i].header.type &&
+                      streamed[i].header.prev_lsn ==
+                          full.value()[i].header.prev_lsn &&
+                      streamed[i].body == full.value()[i].body,
+                  "记录逐条不一致（含 body）");
+    }
+    CHECK_MSG(verify_txn_chains(e, 1, e.next_lsn()).ok(), "日志链应完整");
+
+    // sink 报错应中止迭代并向上传播
+    int seen = 0;
+    const Result<size_t> fail =
+        e.scan_stream(1, e.next_lsn(), [&](const WalRecord&) {
+            ++seen;
+            return Status::Err("stop now");
+        });
+    CHECK_MSG(!fail.ok(), "sink 返回错误时 scan_stream 应向上传播");
+    CHECK_MSG(seen == 1, "sink 报错后不得继续交付后续记录");
+}
+
 int main() {
     const std::string base = "analysis_data";
     std::filesystem::create_directories(base);
@@ -407,6 +465,7 @@ int main() {
     test_clr_and_max_rec_lsn(base + "/clr");
     test_max_rec_lsn_across_txns(base + "/maxlsn");
     test_seeded_analysis_survives_begin_before_range(base + "/seeded");
+    test_stream_scan_matches_read_range(base + "/stream_scan");
 
     std::filesystem::remove_all(base);
 

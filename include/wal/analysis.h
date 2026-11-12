@@ -87,6 +87,10 @@ AnalysisResult analyze(WalEngine& wal, Lsn start_lsn, Lsn end_lsn);
 //   · first_lsn / last_lsn 来自检查点，随后由增量推进 last_lsn
 //   · 其「上一条记录」期望值初始化为种子的 last_lsn，故增量链校验依然有效
 //   · 不在种子、也不在增量里的事务，才算「BEGIN 不在区间内」
+//   · **已结束（kCommitted/kAborted）的种子条目直接丢弃**；以 kActive 身份
+//     出现却带非空 commit_lsn 的条目是自相矛盾的（检查点只应记录快照那一刻
+//     仍未结束的事务），此时把原因写入 scan_error 并立即返回，由调用方拒绝
+//     恢复——绝不在「该 Undo 还是该保留」上猜。
 AnalysisResult analyze_seeded(WalEngine& wal,
                              const std::map<uint64_t, TxnState>& seed_att,
                              Lsn start_lsn, Lsn end_lsn);

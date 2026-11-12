@@ -79,13 +79,21 @@ Status FlushCoordinator::wait_durable(Lsn target) {
                error_lsn_.load(std::memory_order_acquire) != kMaxLsn ||
                !running_;
     });
+    // **顺序必须是「先看 durable、再看 error」。**
+    //
+    // error_lsn_ 是「毒化」标记，一旦置位，所有等待者都会被唤醒。但一个
+    // 已经 durable 的目标与这个错误无关：写线程常常先把前一批成功 fsync
+    //（durable 已推进），下一批才失败。旧实现先查 error、后查 durable，
+    // 会把「已经持久化的提交」报成 flush 失败，调用方因此认为 commit 失败，
+    // 而数据其实早已落盘——多报错误和少报一样是错误。
+    const Lsn durable = durable_lsn_.load(std::memory_order_acquire);
+    if (durable >= target) return Status::Ok();
     if (error_lsn_.load(std::memory_order_acquire) != kMaxLsn) {
         return Status::Err(error_msg_);
     }
     // 谓词里的 !running_ 只是为了让等待者**醒来**，不是让它**成功**。
     // 写线程干净停机（无错误，如 stop_and_join）时目标可能从未持久化，
     // 此时必须报错——返回 Ok 等于对从未落盘的数据承诺了持久化。
-    const Lsn durable = durable_lsn_.load(std::memory_order_acquire);
     if (durable < target) {
         return Status::Err("writer stopped before lsn " +
                            std::to_string(target) +
@@ -259,8 +267,13 @@ void FlushCoordinator::writer_loop_body() {
         if (appended > 0) next_expected_lsn_ = written_max + 1;
 
         if (append_failed || sync_failed) {
+            // append 失败时，pending_ 里剩下的第一条就是**没写进去**的那条。
+            // 旧实现取 `written_max`（最后一条**写成功**的 LSN）当失败点，
+            // 把错误归因到一条其实已经落盘（至少已写入）的记录上，报错
+            // 信息与事实相反。sync 失败则整批未确认，归属 written_max。
             const Lsn first_failed =
-                appended > 0 ? written_max : pending_.front().lsn;
+                append_failed && !pending_.empty() ? pending_.front().lsn
+                                                   : written_max;
             report_error(sync_failed
                              ? ("fsync failed after lsn " +
                                 std::to_string(written_max))

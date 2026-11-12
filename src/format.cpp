@@ -5,6 +5,24 @@
 
 namespace wal {
 
+uint32_t record_crc(const WalRecordHeader& header, const std::byte* body) {
+    // 标准 CRC-32C：从 0xFFFFFFFF 的原始状态开始处理 header 的 crc32c 之前
+    // 的 40 字节，续算 body，最后统一取反一次。
+    uint32_t state =
+        crc32c_extend(0xFFFFFFFFu, &header, offsetof(WalRecordHeader, crc32c));
+    if (body != nullptr && header.length > 0) {
+        state = crc32c_extend(state, body, header.length);
+    }
+    return state ^ 0xFFFFFFFFu;
+}
+
+uint32_t segment_header_crc(const SegmentHeader& header) {
+    // 覆盖 crc32c 字段之前的 24 字节，同样只取反一次。
+    return crc32c_extend(0xFFFFFFFFu, &header,
+                         offsetof(SegmentHeader, crc32c)) ^
+           0xFFFFFFFFu;
+}
+
 WalRecord WalRecord::Make(RecordType type, uint64_t txn_id, Lsn lsn,
                           Lsn prev_lsn, std::vector<std::byte> body_bytes) {
     WalRecord rec;
@@ -21,24 +39,16 @@ WalRecord WalRecord::Make(RecordType type, uint64_t txn_id, Lsn lsn,
     // CRC 覆盖 header 中 crc32c 字段之前的字节（magic/version/flags/lsn/
     // prev_lsn/txn_id/type/length，共 offsetof(WalRecordHeader, crc32c) 字节）
     // + body。排除 crc32c 自身与 padding，避免自指。
-    uint32_t crc = crc32c(&rec.header, offsetof(WalRecordHeader, crc32c));
-    if (!rec.body.empty()) {
-        crc = crc32c_extend(crc, rec.body.data(), rec.body.size());
-    }
-    rec.header.crc32c = crc ^ 0xFFFFFFFF;
+    rec.header.crc32c = record_crc(
+        rec.header, rec.body.empty() ? nullptr : rec.body.data());
     return rec;
 }
 
 bool verify_record(const WalRecordHeader& header, const std::byte* body) {
     if (header.magic != kRecordMagic) return false;
-    // 未来版本（> current）无法安全解析，必须拒绝；旧版本（< current）
-    // 只要布局兼容即可按当前规则校验，不应误判为损坏。
+    // 拒绝未知的更高版本：旧二进制不能按当前布局解释未来格式。
     if (header.version > kFormatVersion) return false;
-    uint32_t crc = crc32c(&header, offsetof(WalRecordHeader, crc32c));
-    if (header.length > 0 && body != nullptr) {
-        crc = crc32c_extend(crc, body, header.length);
-    }
-    return (crc ^ 0xFFFFFFFF) == header.crc32c;
+    return record_crc(header, body) == header.crc32c;
 }
 
 }  // namespace wal

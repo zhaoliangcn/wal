@@ -33,6 +33,23 @@ Transaction::Transaction(WalEngine& wal, BufferPool& pool, uint64_t txn_id,
     : wal_(wal), pool_(pool), txn_id_(txn_id), locks_(&locks) {}
 
 Transaction::~Transaction() {
+    // 析构一个仍处于 kCommitPending 的事务：COMMIT 记录已写进日志，但
+    // 持久化未确认。此时**绝不能**把它从注册表摘掉或释放锁：
+    //   · 若 COMMIT 最终随后续写入落盘，它就是已提交事务；
+    //   · 若没落盘，恢复期必须还能在 ATT 里找到它并 Undo。
+    // 两种可能都要求条目与锁继续存在。析构函数无错可返，痕迹打到 stderr。
+    // 这是 fail-stop 语义：调用方应关闭并重新 open 引擎，由恢复来裁决。
+    if (state_ == TxnRunState::kCommitPending) {
+        std::fprintf(stderr,
+                     "wal: txn %llu destructed while COMMIT is pending "
+                     "(appended at lsn %llu but not durable); keeping it in "
+                     "the txn registry and holding its locks — reopen the "
+                     "engine to let recovery decide\n",
+                     static_cast<unsigned long long>(txn_id_),
+                     static_cast<unsigned long long>(commit_lsn_));
+        std::fflush(stderr);
+        return;
+    }
     // 析构一个仍在 running 的事务 = 静默放弃。必须回滚，否则未提交的改动
     // 会一直留在页缓存里，最终被某个无关的 flush_dirty 刷盘——把「放弃」
     // 变成「提交」。析构函数不能返回错误，所以只能尽力而为并留下痕迹。
@@ -57,6 +74,29 @@ Transaction::~Transaction() {
             std::fflush(stderr);
             return;
         }
+    }
+    // 析构一个 kAbortPending 的事务：ABORT 已追加但持久化/收尾未确认。
+    // 与 kCommitPending 不同，这里**可以**尽力收尾（重试只重 flush，不碰
+    // 日志链）；失败则与 kCommitPending 同款保守处理：条目与锁留在注册表，
+    // 交给恢复期裁决（ABORT 落盘则恢复跳过它，没落盘则恢复重做回滚）。
+    if (state_ == TxnRunState::kAbortPending) {
+        // finalize_abort 会把事务从 ATT 摘除，须与检查点快照互斥。
+        std::shared_lock<std::shared_mutex> gate(
+            wal_.txn_registry().append_gate());
+        const Status st = finalize_abort();
+        if (!st.ok()) {
+            std::fprintf(stderr,
+                         "wal: txn %llu destructed while ABORT is pending "
+                         "(appended at lsn %llu, flush failed: %s); keeping "
+                         "it in the txn registry — reopen the engine to let "
+                         "recovery decide\n",
+                         static_cast<unsigned long long>(txn_id_),
+                         static_cast<unsigned long long>(abort_lsn_),
+                         st.error().c_str());
+            std::fflush(stderr);
+            return;
+        }
+        // 收尾成功：与正常 abort 结束同款，落到下面的注销路径。
     }
     // 走到这里：要么已正常结束，要么析构触发的 abort 已成功——
     // 都不能留在活跃事务表里：一条僵尸记录会让检查点记下一个「永远活跃」
@@ -149,8 +189,11 @@ Status Transaction::update(PageId page, uint32_t offset, const void* old_value,
     // ---- 顺序保证的核心：日志先落，页才动 ------------------------------
     // append 失败则页完全不动：不会留下「改了页但没有对应日志」的状态。
     //
-    // 闸门覆盖「append → touch」这一对，理由同 begin()：否则检查点可能看到
-    // 过时的 last_lsn，Undo 会从那里起步而漏掉这条改动。
+    // 闸门覆盖的区间是 **append → touch → apply 全部**，而不只是 append→touch。
+    // 检查点在同一把闸门下采集 DPT（见 create_checkpoint）：若 apply 落在
+    // 闸门外，会出现「日志 LSN 已小于 CHECKPOINT_BEGIN、但 collect_dpt 时
+    // 该页还不脏」的窗口。检查点的 DPT 不含该页，redo 起点又因为空 DPT
+    // 退到 CHECKPOINT_BEGIN，于是 LSN L 的这条已提交改动被永久漏掉。
     {
         std::shared_lock<std::shared_mutex> gate(
             wal_.txn_registry().append_gate());
@@ -164,37 +207,98 @@ Status Transaction::update(PageId page, uint32_t offset, const void* old_value,
         // 同步到活跃事务表：检查点的 ATT 需要每条记录的 LSN
         //（Undo 从 last_lsn 起步）
         wal_.txn_registry().touch(txn_id_, last_lsn_);
-    }
 
-    const Status applied = apply_change(pool_, c, last_lsn_, /*undo_action=*/false);
-    if (!applied.ok()) {
-        return Status::Err("update: applied to page but failed: " + applied.error());
+        Status applied =
+            apply_change(pool_, c, last_lsn_, /*undo_action=*/false);
+        if (!applied.ok()) {
+            // 池容量耗尽是这里唯一「可恢复」的失败：事务改过的不同页数
+            // 超过 buffer pool 的帧数，且帧全是脏页（脏页旧实现不可驱逐）。
+            // 把脏页刷干净后即可驱逐，再重试一次。
+            //
+            // 这不违反 WAL-before-page：flush_dirty 会先把 WAL 刷到各页的
+            // page_lsn。事务尚未提交，但刷脏页是合法的（ARIES 允许随时
+            // checkpoint/steal）。若失败原因是别的（offset 越界、页 id 非法），
+            // 重试会得到同样的错误并原样返回——不吞错误、不伪造成功。
+            const Result<FlushResult> fr = pool_.flush_dirty(wal_);
+            if (!fr.ok()) {
+                return Status::Err("update: " + applied.error() +
+                                   "; retry after flush failed: " +
+                                   fr.error());
+            }
+            applied = apply_change(pool_, c, last_lsn_, /*undo_action=*/false);
+            if (!applied.ok()) {
+                return Status::Err("update: applied to page but failed: " +
+                                   applied.error());
+            }
+        }
     }
     return Status::Ok();
 }
 
 Status Transaction::commit() {
-    const Status guard = require_running("commit");
-    if (!guard.ok()) return guard;
+    if (state_ == TxnRunState::kNew || state_ == TxnRunState::kCommitted ||
+        state_ == TxnRunState::kAborted) {
+        return require_running("commit");
+    }
+    if (state_ == TxnRunState::kAbortPending) {
+        // ABORT 已追加（CLR 已写完），提交无从谈起。重试 abort() 完成回滚。
+        return Status::Err(
+            "commit: txn " + std::to_string(txn_id_) +
+            " already has an ABORT record appended (lsn " +
+            std::to_string(abort_lsn_) + "); call abort() to finish the "
+            "rollback (it only re-flushes).");
+    }
 
-    const Result<Lsn> lsn =
-        wal_.append(RecordType::COMMIT, txn_id_, last_lsn_, {});
-    if (!lsn.ok()) return Status::Err("commit: append failed: " + lsn.error());
-    last_lsn_ = lsn.value();
+    // 共享闸门覆盖 **append(COMMIT) → flush → 从 ATT 注销** 的全过程。
+    //
+    // 少了它，检查点可以在「COMMIT 已追加、flush 还在等 fsync」的窗口里
+    // 拿到快照：此时事务在 ATT 里仍是 kActive、last_lsn 指向最后一条
+    // UPDATE。恢复期 incremental Analysis 从 CHECKPOINT_BEGIN+1 起扫，
+    // 扫不到更早的 COMMIT，于是 `undo()` 会把**已提交**的事务回滚掉——
+    // 客户端拿到的 commit() 返回值是 OK，数据却没了。
+    //
+    // 代价是快照要等在途 commit 的 fsync（毫秒级），可以接受；正确性不可。
+    std::shared_lock<std::shared_mutex> gate(
+        wal_.txn_registry().append_gate());
+
+    // COMMIT 只追加一次。flush 失败后调用方重试 commit() 时，必须只重做
+    // flush——再追加一条 COMMIT 会让同事务出现两条终态记录，Analysis 会把
+    // 第二条的 prev_lsn 判成链断裂而拒绝恢复。
+    if (!commit_appended_) {
+        const Result<Lsn> lsn =
+            wal_.append(RecordType::COMMIT, txn_id_, last_lsn_, {});
+        if (!lsn.ok()) return Status::Err("commit: append failed: " + lsn.error());
+        commit_lsn_ = lsn.value();
+        last_lsn_ = commit_lsn_;
+        commit_appended_ = true;
+        state_ = TxnRunState::kCommitPending;
+        // 在闸门内把 ATT 里的状态推进到终态。万一 flush 失败、条目留在表里，
+        // 后续检查点也不会把它记为「需要 Undo 的活跃事务」。
+        //
+        // 这不会把「未持久化的提交」伪装成已提交：只有当后续记录（包括
+        // 检查点）真的 fsync 成功时，这条 COMMIT 才必然已随之落盘——
+        // WAL 是一条连续前缀，没有任何持久化点能越过它。
+        wal_.txn_registry().finish(txn_id_, TxnStatus::kCommitted,
+                                   commit_lsn_, last_lsn_);
+    }
 
     // COMMIT 必须已持久化才返回。这是整个 WAL 存在的前提：调用方拿到
     // 「提交成功」就必须能在崩溃后看到这次提交。少这一行 fsync，
     // 「提交成功」就成了谎言。
-    const Status dur = wal_.flush(last_lsn_);
+    const Status dur = wal_.flush(commit_lsn_);
     if (!dur.ok()) {
-        // 提交未落盘：事务仍处于「不确定」状态，日志里已有一条 COMMIT 但
-        // 未持久化。此时既不能释放锁（事务可能仍会恢复为已提交），
-        // 也不能返回成功。
-        return Status::Err("commit: flush failed: " + dur.error());
+        // 提交未落盘：事务停在 kCommitPending。既不能释放锁（它可能仍是
+        // 已提交事务），也不能把它从注册表摘掉（否则恢复不会 Undo 它）。
+        // 调用方可以重试 commit()（只重 flush）或按 fail-stop 重新 open。
+        return Status::Err(
+            "commit: flush failed (COMMIT already appended at lsn " +
+            std::to_string(commit_lsn_) +
+            "; retry commit() or reopen the engine): " + dur.error());
     }
 
     state_ = TxnRunState::kCommitted;
-    // 注销：已提交的事务不再需要 Undo，检查点的 ATT 里不应再有它
+    // 注销：已提交的事务不再需要 Undo，检查点的 ATT 里不应再有它。
+    // 与 append/flush 同处闸门内，快照不可能看到「已提交但仍标记活跃」。
     wal_.txn_registry().remove(txn_id_);
 
     // 严格 2PL：锁持有到事务结束。commit 之后才释放。
@@ -203,6 +307,29 @@ Status Transaction::commit() {
 }
 
 Status Transaction::abort() {
+    if (state_ == TxnRunState::kCommitPending) {
+        // 日志链上已有一条 COMMIT。此时写 CLR 会让 Analysis 看到「已注销
+        // 事务的后续记录」，把整份 WAL 判成链断裂——比不回滚更糟。
+        // 安全的动作只有重试 commit()（只重 flush），或重新 open 交给恢复。
+        return Status::Err(
+            "abort: txn " + std::to_string(txn_id_) +
+            " already has a COMMIT record appended (lsn " +
+            std::to_string(commit_lsn_) +
+            ") but not durable; rollback would corrupt the log chain. "
+            "Retry commit() (it only re-flushes) or reopen the engine.");
+    }
+
+    // 共享闸门覆盖两条路径的收尾（注销要改 ATT，必须与检查点快照互斥）。
+    std::shared_lock<std::shared_mutex> gate(
+        wal_.txn_registry().append_gate());
+
+    // ABORT 只追加一次。flush / flush_dirty 失败后重试 abort() 时，必须
+    // 只重做持久化与收尾——再走一遍回滚会追加「ABORT 之后的 CLR + 第二条
+    // ABORT」，Analysis 把已注销事务的后续记录判成链断裂，整份 WAL 拒绝
+    // 恢复。与 commit 的 commit_appended_ 幂等闸门完全对称。
+    if (state_ == TxnRunState::kAbortPending) {
+        return finalize_abort();
+    }
     const Status guard = require_running("abort");
     if (!guard.ok()) return guard;
 
@@ -232,7 +359,9 @@ Status Transaction::abort() {
     if (!n.ok()) {
         // 回滚失败时**不写 ABORT**：日志里该事务仍是活跃的，下次恢复会
         // 重试回滚。写 ABORT 反而会让恢复认为它已经回滚完毕，丢下残留的
-        // 未回滚改动。
+        // 未回滚改动。（此处留在 kRunning：重试 abort() 会基于已持久化的
+        // 日志重走回滚——已恢复的区间被再次覆盖为同一个 before-image，
+        // 幂等，只是日志多几条 CLR。）
         return Status::Err("abort: undo failed: " + n.error());
     }
 
@@ -241,6 +370,16 @@ Status Transaction::abort() {
     const Result<Lsn> ab = wal_.append(RecordType::ABORT, txn_id_, tail, {});
     if (!ab.ok()) return Status::Err("abort: append ABORT failed: " + ab.error());
 
+    // ABORT 已落日志：从这一刻起事务进入 kAbortPending，此后任何失败都
+    // 只能走 finalize_abort 的「只重 flush」收尾路径（见 kAbortPending 注释）。
+    abort_lsn_ = ab.value();
+    abort_appended_ = true;
+    state_ = TxnRunState::kAbortPending;
+    return finalize_abort();
+}
+
+Status Transaction::finalize_abort() {
+    // 前置：state_ == kAbortPending，且调用方持有 append_gate 共享锁。
     // ABORT 必须**先**持久化再返回。flush_dirty 只保证 WAL 刷到 max page_lsn，
     // 而 page_lsn 是各 CLR 的 LSN——ABORT 追加在它们之后，LSN 更大，
     // 不会被 flush_dirty 覆盖。所以必须显式 flush(ABORT)。
@@ -248,18 +387,29 @@ Status Transaction::abort() {
     // 少这一步的后果：abort 返回「已回滚」但 ABORT 记录尚未落盘。此时崩溃，
     // 恢复期 Analysis 会认为该事务仍然活跃并重做一遍回滚。回滚本身幂等，
     // 所以不会损坏数据，但「abort 已完成」这个承诺是假的。
-    const Status ab_dur = wal_.flush(ab.value());
+    const Status ab_dur = wal_.flush(abort_lsn_);
     if (!ab_dur.ok()) {
-        return Status::Err("abort: flush ABORT failed: " + ab_dur.error());
+        return Status::Err(
+            "abort: flush ABORT failed (ABORT already appended at lsn " +
+            std::to_string(abort_lsn_) +
+            "; retry abort() — it only re-flushes — or reopen the engine): " +
+            ab_dur.error());
     }
 
     // 回滚改动了页 → 必须刷盘才生效。页的 page_lsn 已是各 CLR 的 LSN，
     // flush_dirty 会把 WAL 刷到那个位置才写页。
     const Result<FlushResult> fr = pool_.flush_dirty(wal_);
-    if (!fr.ok()) return Status::Err("abort: flush failed: " + fr.error());
+    if (!fr.ok()) {
+        return Status::Err("abort: flush failed (ABORT already durable at lsn " +
+                           std::to_string(abort_lsn_) +
+                           "; retry abort()): " + fr.error());
+    }
 
-    last_lsn_ = ab.value();
+    last_lsn_ = abort_lsn_;
     state_ = TxnRunState::kAborted;
+    // 先落终态再摘除（与 commit 同款），然后才允许快照看到这张表。
+    wal_.txn_registry().finish(txn_id_, TxnStatus::kAborted, abort_lsn_,
+                               abort_lsn_);
     wal_.txn_registry().remove(txn_id_);
 
     // 锁在 abort 走完之后才释放。若在开头释放，别的事务会在 CLR 还没写完

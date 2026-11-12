@@ -528,6 +528,94 @@ void test_full_recovery_with_dpt(const std::string& base) {
 }
 
 // R10: 损坏的 data record body 在 redo 时必须报错，不能静默跳过
+
+// R8: redo 的工作集超过池容量——恢复不得失败（S7 回归）
+//
+// 旧实现整段 redo 期间从不刷页：capacity=4、10 个不同页必报
+// "buffer pool exhausted"。现在按容量分批刷脏，页变干净后可驱逐。
+void test_redo_workload_exceeds_capacity(const std::string& base) {
+    const std::string wal_dir = base + "/redo_over_capacity";
+    std::filesystem::remove_all(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    MemStore* raw = store.get();
+    BufferPool pool(std::move(store), BufferPoolOptions{4});   // 刻意很小
+
+    // 10 个不同页的 UPDATE（同一事务，简化场景：redo 不依赖 BEGIN/COMMIT）
+    Lsn prev = kNullLsn;
+    for (int p = 1; p <= 10; ++p) {
+        auto u = wal.append(RecordType::UPDATE, 1,
+                            prev, update_body(static_cast<PageId>(p), 0,
+                                              "old0", "new0"));
+        CHECK(u.ok());
+        prev = u.value();
+    }
+    CHECK(wal.flush(prev).ok());
+
+    // 页缓存是空的：全部改动都要在 redo 中应用
+    const auto rr = redo(wal, pool, 1, wal.next_lsn());
+    CHECK_MSG(rr.ok(), ("redo 应成功: " + (rr.ok() ? std::string() : rr.error())).c_str());
+    CHECK_MSG(rr.ok() && rr.value().applied == 10, "10 条记录都应被应用");
+    // 分批刷脏必须已发生：所有页最终都已持久化
+    for (int p = 1; p <= 10; ++p) {
+        CHECK_MSG(raw->text(static_cast<PageId>(p), 0, 4) == "new0",
+                  "每个页的内容都应已落盘");
+    }
+}
+
+// R9: 恢复期 Undo 按**全局 LSN 降序**交错回滚（M7 回归）
+//
+// 两个未提交事务交错写同一字节：T1: u1(X→Y)、u3(Z→W)；T2: u2(Y→Z)。
+// 逐个事务回滚会得到 Y（T2 的 before-image，把时序压扁了）；
+// 全局降序回滚必须得到 X——最早那条 loser 更新之前的状态。
+void test_undo_global_lsn_order(const std::string& base) {
+    const std::string wal_dir = base + "/undo_global_order";
+    std::filesystem::remove_all(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    BufferPool pool(std::move(store), BufferPoolOptions{16});
+
+    // T1: BEGIN(1) u1(2: X→Y) ... u3(6: Z→W)   T2: BEGIN(3) u2(4: Y→Z)
+    auto b1 = wal.append(RecordType::BEGIN, 1, kNullLsn, {});
+    CHECK(b1.ok());
+    auto u1 = wal.append(RecordType::UPDATE, 1, b1.value(),
+                         update_body(1, 0, "XXXX", "YYYY"));
+    CHECK(u1.ok());
+    auto b2 = wal.append(RecordType::BEGIN, 2, kNullLsn, {});
+    CHECK(b2.ok());
+    auto u2 = wal.append(RecordType::UPDATE, 2, b2.value(),
+                         update_body(1, 0, "YYYY", "ZZZZ"));
+    CHECK(u2.ok());
+    auto u3 = wal.append(RecordType::UPDATE, 1, u1.value(),
+                         update_body(1, 0, "ZZZZ", "WWWW"));
+    CHECK(u3.ok());
+    CHECK(wal.flush(u3.value()).ok());
+
+    // 崩溃时页上是 T1 最后写的 W
+    set_text(pool, 1, 0, "WWWW", u3.value());
+
+    const AnalysisResult an = analyze(wal, 1, wal.next_lsn());
+    CHECK_MSG(an.broken_chains == 0, "构造的日志链应完整");
+    CHECK_MSG(an.active_txns.size() == 2, "两个事务都应活跃");
+
+    auto ur = undo(wal, pool, an);
+    CHECK_MSG(ur.ok(), ("undo 应成功: " + (ur.ok() ? std::string() : ur.error())).c_str());
+    CHECK_MSG(ur.ok() && ur.value().records_undone == 3, "3 条 loser 记录都应回滚");
+    CHECK_MSG(ur.ok() && ur.value().txns_aborted == 2, "两个事务都应写 ABORT");
+
+    // 全局降序：undo u3 → Z, undo u2 → Y, undo u1 → X。最终值是 X。
+    CHECK_MSG(get_text(pool, 1, 0, 4) == "XXXX",
+              "全局 LSN 序回滚后应回到最早 loser 更新之前的状态 XXXX");
+
+    // 回滚写出的 CLR/ABORT 必须保持每个事务的链完整（下一次恢复能解析）
+    CHECK_MSG(verify_txn_chains(wal, 1, wal.next_lsn()).ok(),
+              "交错 CLR 之后的日志链必须完整");
+}
+
 void test_redo_rejects_corrupt_body(const std::string& base) {
     const std::string wal_dir = base + "/redo_corrupt";
     std::filesystem::remove_all(wal_dir);
@@ -602,6 +690,9 @@ int main(int argc, char** argv) {
         {"undo_sets_page_lsn_to_clr", test_undo_sets_page_lsn_to_clr},
         {"undo_resumes_after_clr", test_undo_resumes_after_clr},
         {"full_recovery_with_dpt", test_full_recovery_with_dpt},
+        {"redo_workload_exceeds_capacity",
+         test_redo_workload_exceeds_capacity},
+        {"undo_global_lsn_order", test_undo_global_lsn_order},
         {"redo_rejects_corrupt_body", test_redo_rejects_corrupt_body},
         {"flush_dirty_sync_failure_keeps_dirty",
          test_flush_dirty_sync_failure_keeps_dirty},
