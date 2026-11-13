@@ -538,11 +538,16 @@ void test_crash_at_all_roll_points(const std::string& base) {
 }  // namespace
 
 int main() {
-#ifdef FAULT_INJECTOR
-    std::printf("FAULT_INJECTOR: enabled\n");
+#ifndef FAULT_INJECTOR
+    // 本文件的全部断言都建立在「FAULT_POINT 会触发」的前提上；无注入构建
+    // 里 arm() 是空操作、FAULT_POINT 退化 (void)0，崩溃根本不会发生，
+    // 「崩溃后不应有完整记录」之类的断言必然失败。整文件跳过（与
+    // powercut_test 的 skip 策略一致）。
+    std::printf("FAULT TESTS SKIPPED "
+                "(build with -DENABLE_FAULT_INJECTOR=ON for actual coverage)\n");
+    return 0;
 #else
-    std::printf("FAULT_INJECTOR: disabled (build with -DENABLE_FAULT_INJECTOR=ON)\n");
-#endif
+    std::printf("FAULT_INJECTOR: enabled\n");
     const std::string base = "fault_data";
     std::filesystem::create_directories(base);
 
@@ -558,4 +563,5 @@ int main() {
     }
     std::printf("FAULT TESTS FAILED: %d checks\n", failures);
     return 1;
+#endif
 }

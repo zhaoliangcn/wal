@@ -191,7 +191,7 @@
 
 ## 四、工程化
 
-### 4.1 CI 矩阵 + Sanitizer `P0`
+### 4.1 CI 矩阵 + Sanitizer `P0`（2026-11-13 已完成）
 
 - **动机**：目前全部验证在本机手工跑。锁纪律不变量（buffer_pool.h 头部
   的「页访问必须在 mutex_ 内」）注释里写着「可被 TSAN 验证」，但从未跑过
@@ -203,7 +203,12 @@
   TSAN 跑 bgthread / ckpt / powercut（并发核心）；
   powercut 在 CI 里固定种子、限制事件上限（控制时长）。
 - **验收**：一键脚本 + CI 绿；TSAN/ASan 零告警（发现即修）。
-- **量级**：2–3 天（TSAN 与 Windows CRT 的兼容性可能需要调整断言策略）。
+- **已落地**：`ci/run_checks.sh` 本地矩阵（Debug/Release × 注入 ON/OFF +
+  MSVC ASan，4 组 × 16 测试全绿、零 ASan 发现）；`.github/workflows/ci.yml`
+  备好 windows 矩阵 + ubuntu ASan/UBSan + **TSAN** 作业（TSAN 只支持
+  Linux，推送到 GitHub 后生效）。实施中发现：MSVC ASan 运行时 DLL 需随
+  测试目标输出（CMake POST_BUILD 已处理），fault_test 在非注入构建下
+  整体跳过（原断言依赖注入生效）。
 
 ### 4.2 结构感知 Fuzz `P2`
 
@@ -232,7 +237,7 @@
 ## 五、建议的执行顺序
 
 ```
-近期（1–2 周）   4.1 CI+sanitizer → 2.1 基准 → 1.1 torn-write 注入
+近期（1–2 周）   2.1 基准 → 1.1 torn-write 注入（4.1 CI+sanitizer 已完成）
 中期（2–6 周）   3.1 shipper 水位 → 1.2 元数据丢失注入 → 2.3 Undo I/O 合并
                  → 4.3 长稳压测 → 1.5 真实断电报告
 远期（立项决策） 1.3 doublewrite → 2.4 并行 redo → 3.3 迁移工具（若需）

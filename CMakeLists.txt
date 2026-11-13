@@ -28,6 +28,9 @@ endif()
 
 # 故障注入：默认关闭；开启后关键写入路径的 FAULT_POINT 生效并抛出 option()
 option(ENABLE_FAULT_INJECTOR "Enable fault injection points" OFF)
+# AddressSanitizer（MSVC: /fsanitize=address；GCC/Clang: -fsanitize=address）。
+# PUBLIC：连同测试目标一起插桩。TSAN 不支持 Windows，见 ci 工作流的 ubuntu 作业。
+option(ENABLE_ASAN "Enable AddressSanitizer" OFF)
 
 # 核心库
 add_library(wal
@@ -58,6 +61,18 @@ if(ENABLE_FAULT_INJECTOR)
 endif()
 find_package(Threads REQUIRED)
 target_link_libraries(wal PUBLIC Threads::Threads)
+
+if(ENABLE_ASAN)
+    if(MSVC)
+        # MSVC ASan 要求禁用增量链接；Debug 运行时 (/MDd) 自 VS 17.6 起支持
+        target_compile_options(wal PUBLIC /fsanitize=address)
+        target_link_options(wal PUBLIC /fsanitize=address /INCREMENTAL:NO)
+    else()
+        target_compile_options(wal PUBLIC -fsanitize=address
+                                           -fno-omit-frame-pointer -g)
+        target_link_options(wal PUBLIC -fsanitize=address)
+    endif()
+endif()
 
 # 冒烟 / 驱动程序
 add_executable(wal_smoke tests/smoke.cpp)
@@ -140,3 +155,24 @@ add_test(NAME cvprobe  COMMAND wal_cvworker_probe 200)
 add_test(NAME retention COMMAND wal_retention_test)
 add_test(NAME fuzz     COMMAND wal_fuzz_test 20240617 120 24)
 # 模糊测试也覆盖 Analysis：随机日志扫描后不得臆造事务状态
+# ---------------------------------------------------------------------------
+# ASan 运行时 DLL 随测试目标一起输出。
+#
+# MSVC 的 /fsanitize=address 依赖 clang_rt.asan*_dynamic-x86_64.dll，而
+# ctest 不继承开发环境 PATH——缺 DLL 的表现为所有测试 0xc0000135（本机
+# 实际踩过）。从 CMAKE_CXX_COMPILER 所在目录复制对应版本的 DLL。
+if(ENABLE_ASAN AND MSVC)
+    get_filename_component(_asan_dll_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    file(GLOB _asan_dlls "${_asan_dll_dir}/clang_rt.asan*_dynamic-x86_64.dll")
+    if(_asan_dlls)
+        foreach(_t wal_smoke wal_recovery_test wal_fault_test wal_powercut_test
+                   wal_analysis_test wal_buffer_pool_test wal_redo_test
+                   wal_txn_test wal_ckpt_test wal_lock_test wal_segindex_test
+                   wal_bgthread_test wal_cvworker_probe wal_retention_test
+                   wal_shipper_test wal_fuzz_test)
+            add_custom_command(TARGET ${_t} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        ${_asan_dlls} $<TARGET_FILE_DIR:${_t}>)
+        endforeach()
+    endif()
+endif()

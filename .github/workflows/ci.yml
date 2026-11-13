@@ -1,0 +1,82 @@
+# WAL 引擎 CI 矩阵（docs/roadmap.md 4.1）
+#
+# 本仓库当前无远程仓库；此工作流在推送到 GitHub 后即生效。本地等价检查：
+#   ci/run_checks.sh
+#
+# 覆盖面与理由：
+#   · windows-msvc —— 开发主力平台的 Debug/Release + 注入矩阵；
+#   · ubuntu-asan-ubsan —— GCC 的 ASan + UBSan：堆越界/UB 类缺陷
+#     （历史真实出现过一次堆越界，见 review-round2.md §五）；
+#   · ubuntu-tsan —— TSAN 只支持 Linux，专门跑并发核心
+#     （bgthread / ckpt / txn / lock / shipper），验证 buffer_pool.h
+#     头部的锁纪律不变量。powercut 在 TSAN 下排除（250+ 个子进程 ×
+#     TSAN 启动开销过长；其断电路径由 windows 与 asan 作业覆盖）。
+#
+# 已知前提：ENABLE_FAULT_INJECTOR=ON 才有故障注入与断电模拟覆盖；
+# powercut 用例耗时约 40s（Windows）/ 60s（Linux），保留在默认矩阵中。
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-msvc:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cfg: Debug,   fi: ON }
+          - { cfg: Release, fi: ON }
+          - { cfg: Debug,   fi: OFF }   # 非注入构建必须照常编译并通过
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DENABLE_FAULT_INJECTOR=${{ matrix.fi }}
+      - name: Build
+        run: cmake --build build --config ${{ matrix.cfg }} --parallel
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.cfg }} --output-on-failure
+
+  ubuntu-asan-ubsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_BUILD_TYPE=Debug
+          -DENABLE_FAULT_INJECTOR=ON -DENABLE_ASAN=ON
+          -DCMAKE_CXX_FLAGS="-fsanitize=undefined -fno-sanitize-recover=all"
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  ubuntu-tsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure (clang ThreadSanitizer)
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DENABLE_FAULT_INJECTOR=ON
+          -DCMAKE_CXX_FLAGS="-fsanitize=thread -g"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+      - name: Build
+        run: cmake --build build --parallel
+      # TSAN 与断电模拟的 _exit 子进程模型开销过大：powercut 排除，
+      # 其崩溃一致性由 windows 与 asan-ubsan 作业覆盖。
+      - name: Test (ThreadSanitizer, concurrency core)
+        run: >
+          ctest --test-dir build --output-on-failure
+          -E "powercut" --timeout 600
