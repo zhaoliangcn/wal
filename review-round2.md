@@ -101,8 +101,15 @@ kCommitPending 幂等 commit、abort 拒绝路径、`truncate(kNullLsn)` 拒绝�
    discard_before），照传给 truncate 会把检查点自身删光——已在 checkpoint.h
    写明警示；truncate_wal 的回绕测试改用合法的尾部截断场景。
 
-**遗留观瞻**（本轮未做，量级为独立设计项）：M8 断电级验证、复制侧水位
-（shipper 集成 truncate 水位）、redo/undo 的流式 prev_lsn 链遍历优化。
+**遗留观瞻**（后续）：复制侧水位（shipper 集成 truncate 水位）、
+redo/undo 的流式 prev_lsn 链遍历优化、torn-write 与元数据丢失注入。
+
+**断电级验证（M8，2026-11-13 已完成）**：见 review-round2.md 附录与
+docs/design-c++17.md §12——影子页缓存模拟 + 两进程逐事件断电，两轮共
+251 个断电点全部通过（零已提交数据丢失、零泄漏、零恢复失败）；验证过程
+中修复了模拟层自身的两个语义缺陷（ftruncate 扩展需走影子、稀疏洞全零
+槽位按新页处理）与测试的一处无锁误用。M8 的「目录项持久性」部分受平台
+限制（Windows 无 dir fsync），模型无法覆盖，已在文档中如实标注。
 
 ## 六、原始修复计划（存档）
 

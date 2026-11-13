@@ -8,6 +8,12 @@
 // 抽出为独立头文件的原因：manifest 与 segment_manager 都需要它，
 // 且 MSVC 的 _open/_read 等在 /W4 下会触发 C4996 弃用告警，
 // 统一在此处抑制，避免每个 .cpp 重复 pragma。
+//
+// 本文件分三层：
+//   1. 平台原语（*_raw，见下方两个平台分支）
+//   2. 断电模拟层（FAULT_INJECTOR 构建才有，见下方「断电模拟」注释）
+//   3. 公共入口（pread/pwrite/fsync/...，FAULT_INJECTOR 构建走模拟层，
+//      否则直接转发 *_raw，零开销）
 #ifdef __CYGWIN__
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -24,7 +30,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -40,7 +49,9 @@ using ssize_t = __int64;  // MSVC 无 ssize_t
 namespace wal {
 namespace io {
 
-inline ssize_t pread(int fd, void* buf, size_t n, uint64_t off) {
+// ---- 平台原语（第 1 层）。公共入口在文件末尾，勿直接调用 *_raw。--------
+
+inline ssize_t pread_raw(int fd, void* buf, size_t n, uint64_t off) {
     const __int64 saved = _telli64(fd);
     if (_lseeki64(fd, static_cast<__int64>(off), SEEK_SET) < 0) return -1;
     // _read 的长度参数是 unsigned（32 位），超过 4GB 会被静默截断成更小的
@@ -59,7 +70,7 @@ inline ssize_t pread(int fd, void* buf, size_t n, uint64_t off) {
     return static_cast<ssize_t>(done);
 }
 
-inline ssize_t pwrite(int fd, const void* buf, size_t n, uint64_t off) {
+inline ssize_t pwrite_raw(int fd, const void* buf, size_t n, uint64_t off) {
     const __int64 saved = _telli64(fd);
     if (_lseeki64(fd, static_cast<__int64>(off), SEEK_SET) < 0) return -1;
     const char* p = static_cast<const char*>(buf);
@@ -75,19 +86,19 @@ inline ssize_t pwrite(int fd, const void* buf, size_t n, uint64_t off) {
     return static_cast<ssize_t>(done);
 }
 
-inline int fsync(int fd) { return _commit(fd); }
-inline int open_rw(const char* path) {
+inline int fsync_raw(int fd) { return _commit(fd); }
+inline int open_rw_raw(const char* path) {
     return _open(path, _O_RDWR | _O_CREAT | _O_BINARY, _S_IREAD | _S_IWRITE);
 }
-inline int open_rd(const char* path) { return _open(path, _O_RDONLY | _O_BINARY); }
-inline int truncate(int fd, uint64_t off) {
+inline int open_rd_raw(const char* path) { return _open(path, _O_RDONLY | _O_BINARY); }
+inline int truncate_raw(int fd, uint64_t off) {
     // _chsize 的第二个参数是 long（MSVC 上 32 位）：超过 2GB 的偏移会被
     // 截断成负数或一个更小的值，表现为「截断成功但文件长度不对」。
     // _chsize_s 接受 __int64，成功返回 0，失败返回 errno。
     return _chsize_s(fd, static_cast<__int64>(off)) == 0 ? 0 : -1;
 }
-inline void close(int fd) { ::_close(fd); }
-inline uint64_t file_size(int fd) {
+inline void close_raw(int fd) { ::_close(fd); }
+inline uint64_t file_size_raw(int fd) {
     // **必须恢复原偏移。** 旧实现把「lseek 到 END 之后的当前位置」当成
     // 原偏移保存，再 seek 到它——结果 fd 永远停在 EOF。紧接其后的
     // `::write(fd, &hdr, ...)` 于是把段头写到文件末尾，而不是 offset 0，
@@ -109,22 +120,22 @@ inline uint64_t file_size(int fd) {
 namespace wal {
 namespace io {
 
-inline ssize_t pread(int fd, void* buf, size_t n, uint64_t off) {
+inline ssize_t pread_raw(int fd, void* buf, size_t n, uint64_t off) {
     return ::pread(fd, buf, n, static_cast<off_t>(off));
 }
-inline ssize_t pwrite(int fd, const void* buf, size_t n, uint64_t off) {
+inline ssize_t pwrite_raw(int fd, const void* buf, size_t n, uint64_t off) {
     return ::pwrite(fd, buf, n, static_cast<off_t>(off));
 }
-inline int fsync(int fd) { return ::fsync(fd); }
-inline int open_rw(const char* path) {
+inline int fsync_raw(int fd) { return ::fsync(fd); }
+inline int open_rw_raw(const char* path) {
     return ::open(path, O_RDWR | O_CREAT, 0644);
 }
-inline int open_rd(const char* path) { return ::open(path, O_RDONLY); }
-inline int truncate(int fd, uint64_t off) {
+inline int open_rd_raw(const char* path) { return ::open(path, O_RDONLY); }
+inline int truncate_raw(int fd, uint64_t off) {
     return ::ftruncate(fd, static_cast<off_t>(off));
 }
-inline void close(int fd) { ::close(fd); }
-inline uint64_t file_size(int fd) {
+inline void close_raw(int fd) { ::close(fd); }
+inline uint64_t file_size_raw(int fd) {
     const off_t saved = ::lseek(fd, 0, SEEK_CUR);
     const off_t end = ::lseek(fd, 0, SEEK_END);
     if (saved >= 0) ::lseek(fd, saved, SEEK_SET);
@@ -135,6 +146,347 @@ inline uint64_t file_size(int fd) {
 }  // namespace wal
 
 #endif  // _WIN32
+
+// ===========================================================================
+// 断电模拟层（第 2 层，仅 FAULT_INJECTOR 构建编译；用法见 tests/powercut_test.cpp）
+//
+// 模型：pwrite 只把数据放进**按路径键控的影子页缓存**（写序队列），fsync 才
+// 把影子真正写进文件并刷盘；模拟事件（pwrite / fsync / truncate，全局计数）
+// 到达预设编号时进程 **_exit(70)——影子丢弃，未 fsync 的数据全部丢失**，
+// 已 fsync 的数据保留。这与断电的关键语义一致：write 成功 ≠ 持久，
+// fsync 才是持久点。pread / file_size 读的是「磁盘 + 影子」的合并视图
+// （等价于 OS 页缓存的读己之写）。
+//
+// **模型偏差（有意为之，解读测试结论时必须知道）**：
+//   · 元数据操作立即持久：rename / unlink / truncate / 目录项变更不丢失
+//     （现实中 POSIX 需 fsync_dir、Windows 无等价原语——引擎已实现
+//     fsync_dir 调用链，但本模型证明不了目录项持久性，只验证数据一致性）；
+//   · 无 torn write：一次写要么完整留在影子、要么完全不落盘（页级撕裂由
+//     PageTrailer CRC 单独防御，torn segment tail 由段管理器单独防御）；
+//   · 绕过 wal::io 的写入（std:: 流、测试自管的 CRT 句柄）不经过模型；
+//   · close 不丢影子：真实 OS 的未刷页缓存在 fd 关闭后仍然存在，直到断电。
+// ===========================================================================
+#ifdef FAULT_INJECTOR
+
+#include <map>
+#include <mutex>
+
+namespace wal {
+namespace io {
+
+namespace powersim {
+
+struct Run {
+    uint64_t off;
+    std::vector<unsigned char> data;
+};
+
+struct State {
+    std::mutex mu;
+    bool active{false};
+    bool trace{false};
+    uint64_t crash_at{0};   // 0 = 只记账不断电
+    uint64_t counter{0};
+    std::map<int, std::string> fd_path;                    // fd → 打开路径
+    std::map<std::string, std::vector<Run>> pend;          // 路径 → 未 fsync 写序
+    // 路径 → 未 fsync 的「向扩展方向 truncate」。真实文件系统上 ftruncate
+    // 的长度变更同样要先 fsync 才断电安全（否则断电回退到旧长度）；直接
+    // truncate_raw 会把扩展出来的零字节立即写进磁盘，让「段头尚未持久」
+    // 的崩溃残留段（S4 场景）被误判成「32 字节全零的坏段头」。
+    std::map<std::string, uint64_t> pend_size;
+
+    // 事件计数。返回 true = 应当在此刻断电。
+    bool tick() {
+        ++counter;
+        return crash_at != 0 && counter == crash_at;
+    }
+    void trace_ev(const char* kind, const std::string& path, uint64_t off,
+                  size_t n, const unsigned char* data = nullptr) {
+        if (!trace) return;
+        std::fprintf(stderr, "EV %llu %s %s off=%llu n=%zu",
+                     static_cast<unsigned long long>(counter), kind,
+                     path.c_str(), static_cast<unsigned long long>(off), n);
+        if (data != nullptr && n >= 4) {
+            std::fprintf(stderr, " head=%02x%02x%02x%02x", data[0], data[1],
+                         data[2], data[3]);
+        }
+        std::fprintf(stderr, "\n");
+    }
+};
+
+inline State& state() {
+    static State s;
+    return s;
+}
+
+// 断电：影子本来就是内存，进程退出即丢弃。**绝不**运行 atexit / 析构 /
+// CRT 缓冲清理——那些会把「未 fsync」的数据偷偷落盘，模拟就失效了。
+// 退出码 70 供驱动进程区分「断电」与「正常完成 / 异常」。
+[[noreturn]] inline void crash() { _exit(70); }
+
+}  // namespace powersim
+
+// 启用断电模拟。crash_at_event：第 N 个模拟事件触发断电；0 = 只记账不断电
+// （用于统计一次工作负载的模拟事件总数）。必须在打开引擎**之前**调用。
+inline void power_sim_enable(uint64_t crash_at_event) {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.active = true;
+    s.crash_at = crash_at_event;
+    s.counter = 0;
+#ifdef _WIN32
+    char buf[8];
+    size_t sz = 0;
+    if (!getenv_s(&sz, buf, sizeof(buf), "WAL_POWER_TRACE") && sz > 0) {
+        s.trace = true;
+    }
+#else
+    if (std::getenv("WAL_POWER_TRACE") != nullptr) s.trace = true;
+#endif
+}
+
+inline bool power_sim_active() {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.active;
+}
+
+// 已发生的模拟事件数（pwrite / fsync / truncate 之和）。
+inline uint64_t power_sim_event_count() {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.counter;
+}
+
+namespace powersim {
+
+inline void note_open(int fd, const char* path) {
+    auto& s = state();
+    if (!s.active) return;
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.fd_path[fd] = path;
+}
+
+inline void note_close(int fd) {
+    auto& s = state();
+    if (!s.active) return;
+    std::lock_guard<std::mutex> lk(s.mu);
+    // 只解除 fd → 路径关联；影子保留——真实 OS 的未刷页缓存在 fd 关闭后
+    // 仍然存在（同一文件重新打开还能读到），直到断电才消失。
+    s.fd_path.erase(fd);
+}
+
+// pwrite 的模型接管。返回 -2 = 模型未接管（未启用 / fd 来路不明），
+// 调用方回退真实路径。
+inline ssize_t hook_pwrite(int fd, const void* buf, size_t n, uint64_t off) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.active) return -2;
+    const auto pit = s.fd_path.find(fd);
+    if (pit == s.fd_path.end()) return -2;
+    const unsigned char* b = static_cast<const unsigned char*>(buf);
+    s.pend[pit->second].push_back(
+        Run{off, std::vector<unsigned char>(b, b + n)});
+    if (s.tick()) { s.trace_ev("PWRITE", pit->second, off, n, b); crash(); }
+    s.trace_ev("PWRITE", pit->second, off, n, b);
+    return static_cast<ssize_t>(n);
+}
+
+inline ssize_t hook_pread(int fd, void* buf, size_t n, uint64_t off) {
+    auto& s = state();
+    std::vector<Run> runs;
+    bool hooked = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.active) return -2;
+        const auto pit = s.fd_path.find(fd);
+        if (pit == s.fd_path.end()) return -2;
+        hooked = true;
+        const auto rit = s.pend.find(pit->second);
+        if (rit != s.pend.end()) runs = rit->second;
+    }
+    if (!hooked) return -2;
+
+    // 真实内容打底，影子按写序覆盖（读己之写）
+    std::memset(buf, 0, n);
+    const ssize_t r = pread_raw(fd, buf, n, off);
+    if (r < 0) return r;
+    uint64_t extent = (r > 0) ? off + static_cast<uint64_t>(r) : off;
+    unsigned char* out = static_cast<unsigned char*>(buf);
+    for (const Run& run : runs) {
+        const uint64_t run_end = run.off + run.data.size();
+        if (run_end > extent) extent = run_end;
+        if (run_end <= off) continue;
+        if (run.off >= off + static_cast<uint64_t>(n)) continue;
+        const size_t src = (run.off < off)
+                               ? static_cast<size_t>(off - run.off)
+                               : 0;
+        const uint64_t dst_u = (run.off < off) ? off : run.off;
+        const size_t dst = static_cast<size_t>(dst_u - off);
+        size_t cnt = run.data.size() - src;
+        if (cnt > n - dst) cnt = n - dst;
+        std::memcpy(out + dst, run.data.data() + src, cnt);
+    }
+    const uint64_t avail =
+        (extent > off) ? (extent - off) : 0;
+    return static_cast<ssize_t>(
+        (avail < static_cast<uint64_t>(n)) ? avail : static_cast<uint64_t>(n));
+}
+
+inline int hook_fsync(int fd) {
+    auto& s = state();
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.active) return -2;
+        if (s.tick()) crash();   // 断电在 fsync 生效前：影子丢弃 = 数据全丢
+        s.trace_ev("FSYNC", s.fd_path.count(fd) ? s.fd_path[fd] : "?", 0, 0);
+        const auto pit = s.fd_path.find(fd);
+        if (pit != s.fd_path.end()) {
+            const auto rit = s.pend.find(pit->second);
+            if (rit != s.pend.end()) {
+                // 影子按写序落盘；真实 pwrite 不回环进 hook（raw 直达）
+                for (const Run& run : rit->second) {
+                    pwrite_raw(fd, run.data.data(), run.data.size(), run.off);
+                }
+                rit->second.clear();
+            }
+            const auto sit = s.pend_size.find(pit->second);
+            if (sit != s.pend_size.end() && sit->second > file_size_raw(fd)) {
+                truncate_raw(fd, sit->second);
+            }
+            s.pend_size.erase(pit->second);
+        }
+    }
+    return fsync_raw(fd);
+}
+
+inline int hook_truncate(int fd, uint64_t off) {
+    auto& s = state();
+    const uint64_t real_size = file_size_raw(fd);
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.active) return -2;
+        if (s.tick()) crash();
+        const auto pit = s.fd_path.find(fd);
+        if (pit != s.fd_path.end()) {
+            const auto rit = s.pend.find(pit->second);
+            if (rit != s.pend.end()) {
+                // 截断点以下的影子保留（真实页缓存语义：截断丢弃的是
+                // off 之后的数据，之前的数据仍未 fsync），之上的丢弃。
+                std::vector<Run> kept;
+                for (Run& run : rit->second) {
+                    if (run.off >= off) continue;
+                    if (run.off + run.data.size() <= off) {
+                        kept.push_back(std::move(run));
+                        continue;
+                    }
+                    // 跨截断点：拆分，保留 off 以下部分
+                    const size_t keep =
+                        static_cast<size_t>(off - run.off);
+                    kept.push_back(
+                        Run{run.off, std::vector<unsigned char>(
+                                         run.data.begin(),
+                                         run.data.begin() +
+                                             static_cast<ptrdiff_t>(keep))});
+                }
+                rit->second = std::move(kept);
+            }
+            if (off > real_size) {
+                // **扩展方向的 truncate 走影子**：ftruncate 的长度变更在
+                // fsync 之前不断电安全。立即 truncate_raw 会把零字节扩展
+                // 直接落盘（见 pend_size 注释）。
+                s.pend_size[pit->second] = off;
+                return 0;
+            }
+            // 收缩：模型偏差（立即持久）。同时清掉旧 pend_size。
+            s.pend_size.erase(pit->second);
+        }
+    }
+    return truncate_raw(fd, off);
+}
+
+inline uint64_t hook_file_size(int fd, uint64_t real_size) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.active) return real_size;
+    const auto pit = s.fd_path.find(fd);
+    if (pit == s.fd_path.end()) return real_size;
+    uint64_t sz = real_size;
+    const auto rit = s.pend.find(pit->second);
+    if (rit != s.pend.end()) {
+        for (const Run& run : rit->second) {
+            const uint64_t end = run.off + run.data.size();
+            if (end > sz) sz = end;
+        }
+    }
+    const auto sit = s.pend_size.find(pit->second);
+    if (sit != s.pend_size.end() && sit->second > sz) sz = sit->second;
+    return sz;
+}
+
+}  // namespace powersim
+
+// ---- 公共入口（第 3 层）：FAULT_INJECTOR 构建走模拟层 ------------------
+
+inline ssize_t pread(int fd, void* buf, size_t n, uint64_t off) {
+    const ssize_t hooked = powersim::hook_pread(fd, buf, n, off);
+    return hooked == -2 ? pread_raw(fd, buf, n, off) : hooked;
+}
+inline ssize_t pwrite(int fd, const void* buf, size_t n, uint64_t off) {
+    const ssize_t hooked = powersim::hook_pwrite(fd, buf, n, off);
+    return hooked == -2 ? pwrite_raw(fd, buf, n, off) : hooked;
+}
+inline int fsync(int fd) {
+    const int hooked = powersim::hook_fsync(fd);
+    return hooked == -2 ? fsync_raw(fd) : hooked;
+}
+inline int open_rw(const char* path) {
+    const int fd = open_rw_raw(path);
+    powersim::note_open(fd, path);
+    return fd;
+}
+inline int open_rd(const char* path) {
+    const int fd = open_rd_raw(path);
+    powersim::note_open(fd, path);
+    return fd;
+}
+inline int truncate(int fd, uint64_t off) {
+    const int hooked = powersim::hook_truncate(fd, off);
+    return hooked == -2 ? truncate_raw(fd, off) : hooked;
+}
+inline void close(int fd) {
+    powersim::note_close(fd);
+    close_raw(fd);
+}
+inline uint64_t file_size(int fd) {
+    return powersim::hook_file_size(fd, file_size_raw(fd));
+}
+
+}  // namespace io
+}  // namespace wal
+
+#else  // 非 FAULT_INJECTOR 构建：直接转发平台原语，零开销
+
+namespace wal {
+namespace io {
+
+inline ssize_t pread(int fd, void* buf, size_t n, uint64_t off) {
+    return pread_raw(fd, buf, n, off);
+}
+inline ssize_t pwrite(int fd, const void* buf, size_t n, uint64_t off) {
+    return pwrite_raw(fd, buf, n, off);
+}
+inline int fsync(int fd) { return fsync_raw(fd); }
+inline int open_rw(const char* path) { return open_rw_raw(path); }
+inline int open_rd(const char* path) { return open_rd_raw(path); }
+inline int truncate(int fd, uint64_t off) { return truncate_raw(fd, off); }
+inline void close(int fd) { close_raw(fd); }
+inline uint64_t file_size(int fd) { return file_size_raw(fd); }
+
+}  // namespace io
+}  // namespace wal
+
+#endif  // FAULT_INJECTOR
 
 // ---------------------------------------------------------------------------
 // 目录级刷盘（实现在 src/wal_io.cpp，跨平台的声明在此统一）

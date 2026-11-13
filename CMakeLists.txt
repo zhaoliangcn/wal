@@ -71,6 +71,10 @@ target_link_libraries(wal_recovery_test PRIVATE wal)
 add_executable(wal_fault_test tests/fault_test.cpp)
 target_link_libraries(wal_fault_test PRIVATE wal)
 
+# 断电级持久性验证（两进程逐事件断电，需 ENABLE_FAULT_INJECTOR=ON）
+add_executable(wal_powercut_test tests/powercut_test.cpp)
+target_link_libraries(wal_powercut_test PRIVATE wal)
+
 # ARIES Analysis 阶段测试
 add_executable(wal_analysis_test tests/analysis_test.cpp)
 target_link_libraries(wal_analysis_test PRIVATE wal)
@@ -123,6 +127,7 @@ enable_testing()
 add_test(NAME smoke    COMMAND wal_smoke)
 add_test(NAME recovery COMMAND wal_recovery_test)
 add_test(NAME fault    COMMAND wal_fault_test)
+add_test(NAME powercut COMMAND wal_powercut_test powercut_data)
 add_test(NAME analysis   COMMAND wal_analysis_test)
 add_test(NAME bufferpool COMMAND wal_buffer_pool_test)
 add_test(NAME redo     COMMAND wal_redo_test)
