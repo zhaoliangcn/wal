@@ -1,0 +1,69 @@
+name: 功能请求
+description: 提出新能力、设计改进或工程化需求
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先确认它不是 [roadmap](https://github.com/zhaoliangcn/wal/blob/main/docs/roadmap.md) 中已列出的条目；如果是，请直接引用编号并补充新信息。
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 动机
+      description: 解决什么问题，当前在哪一步失败或受限。
+    validations:
+      required: true
+
+  - type: input
+    id: reference
+    attributes:
+      label: 对应设计章节
+      placeholder: "docs/design-c++17.md §7.9 / docs/roadmap.md 2.1"
+    validations:
+      required: false
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+      description: 具体到 API、文件格式、锁序或验证方式；若尚未定型，请列出候选方案与取舍。
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 怎样算完成，如何证明它没有引入静默数据损坏。
+      placeholder: |
+        - 新增/扩展哪些 ctest 用例
+        - 需要跑哪些故障注入 / 断电 / fuzz 场景
+        - 设计文档需要同步哪些章节
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: 不变量影响
+      options:
+        - label: 不改变提交持久化语义
+          required: false
+        - label: 不改变 WAL-before-page / page_lsn 语义
+          required: false
+        - label: 不改变 LSN 单调与段文件格式
+          required: false
+        - label: 不改变恢复期写入互斥规则
+          required: false
+        - label: 需要更新 docs/design-c++17.md
+          required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 备选方案与风险
+      description: 为什么选择当前方案，代价是什么。
+    validations:
+      required: false

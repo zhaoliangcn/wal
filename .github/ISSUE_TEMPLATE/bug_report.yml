@@ -1,0 +1,118 @@
+name: 缺陷报告
+description: 报告可复现的编译、测试、崩溃、挂起或数据一致性问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这个项目的核心目标是崩溃一致性。请优先给出可复现的步骤与证据，而不是只描述现象。
+        安全漏洞不要公开提交，见 [SECURITY.md](https://github.com/zhaoliangcn/wal/blob/main/SECURITY.md)。
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 问题类型
+      options:
+        - 编译失败
+        - 测试失败
+        - 恢复 / 数据一致性
+        - 崩溃 / 挂起
+        - 构建系统 / CI
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 发生了什么，涉及的模块或 API。
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: 提交版本
+      placeholder: "git rev-parse --short HEAD 的输出"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: toolchain
+    attributes:
+      label: 编译器与 CMake
+      placeholder: "MSVC 19.x / GCC 13 / clang 18；CMake 3.15+"
+    validations:
+      required: true
+
+  - type: input
+    id: options
+    attributes:
+      label: 构建选项
+      description: 故障注入与 sanitizer 是否开启会改变覆盖范围。
+      placeholder: "ENABLE_FAULT_INJECTOR=ON, ENABLE_ASAN=OFF"
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 尽量给出一组能直接复制的构建与运行命令。
+      placeholder: |
+        cmake -S . -B build -DENABLE_FAULT_INJECTOR=ON
+        cmake --build build --config Debug
+        ctest --test-dir build -C Debug --output-on-failure -R <用例名>
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+      description: 最好引用 docs/design-c++17.md 中的具体不变量。
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为与日志
+      description: 贴关键输出即可；模糊测试请附上失败 seed。
+      render: shell
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 已完成的检查
+      options:
+        - label: 已确认测试目录是干净的，不是上一轮残留
+          required: false
+        - label: 已跑过 ci/run_checks.sh 或对应 ctest 用例
+          required: false
+        - label: 已查阅 docs/design-c++17.md 的相关章节
+          required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 相关提交、变异试验结果、你已排除的假设等。
+    validations:
+      required: false

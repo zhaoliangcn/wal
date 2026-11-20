@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 设计与实现状态
+    url: https://github.com/zhaoliangcn/wal/blob/main/docs/design-c++17.md
+    about: 权威设计文档，标注了已实现与未实现能力；docs/design.md 已废弃。
+  - name: 后续工作方向
+    url: https://github.com/zhaoliangcn/wal/blob/main/docs/roadmap.md
+    about: 已知缺口、优先级与验收标准。
+  - name: 安全漏洞报告
+    url: https://github.com/zhaoliangcn/wal/security/advisories/new
+    about: 私有报告渠道，不要在公开 issue 中贴可利用细节。
