@@ -3,6 +3,8 @@
 [![ci](https://github.com/zhaoliangcn/wal/actions/workflows/ci.yml/badge.svg)](https://github.com/zhaoliangcn/wal/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+[English](README_EN.md) | 中文
+
 一个以**崩溃一致性**为核心的 C++17 WAL（Write-Ahead Log）引擎设计验证实现。项目围绕 ARIES 的 Analysis / Redo / Undo 链路，落地了段管理、组提交、事务、行锁、检查点、保留策略与复制消费者，并把「静默数据损坏」当作首要防范对象：损坏、缺失、链断裂等场景一律显式失败，而不是返回残缺结果。
 
 > 定位：单写者、事务串行提交、单进程多库隔离的**设计验证实现**。核心崩溃一致性已闭环，但不等于生产级数据库存储引擎。不要把不可再生数据交给它。

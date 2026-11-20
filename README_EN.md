@@ -1,0 +1,106 @@
+# wal
+
+[![ci](https://github.com/zhaoliangcn/wal/actions/workflows/ci.yml/badge.svg)](https://github.com/zhaoliangcn/wal/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+中文 | English
+
+A C++17 WAL (Write-Ahead Log) engine design-validation implementation centered on **crash consistency**. It covers the ARIES Analysis / Redo / Undo path, segment management, group commit, transactions, row locks, checkpoints, retention policy, and a replication consumer. Silent data corruption is the primary adversary: corruption, missing files, and broken chains fail explicitly rather than returning partial results.
+
+> Scope: a **design-validation implementation** with a single writer, serialized transaction commits, and single-process multi-database isolation. The core crash-consistency path is complete, but this is not a production-grade database storage engine. Do not store irreplaceable data in it.
+
+## Current status
+
+| Area | Status |
+|------|--------|
+| Write path | `append` -> striped lock-free ring -> contiguous-prefix write -> group-commit `fsync`; `flush(lsn)` returning OK is the durability point |
+| Segment management | Byte-capacity rollover, segment directory manifest, sparse LSN index, torn-tail truncation, cross-segment `truncate` / `discard_before` |
+| Recovery | ARIES Analysis (ATT + chain validation), Redo / Undo (CLR, DPT integration); recovery is refused on broken chains |
+| Transactions and pages | `Transaction` (log-before-page, durable commit, abort/CLR), `BufferPool` (WAL-before-page, recLSN), `LockManager` (strict 2PL) |
+| Checkpoint and retention | ATT/DPT persistence, four-dimensional truncation, replication consumer shipper; the backup side has a watermark registration interface only |
+| Validation | 16 ctest targets; fault injection; two-process per-event power-cut simulation (251 cut points); Windows/Linux CI matrix |
+| Not covered | Performance benchmarks and metrics, torn-write / metadata-loss injection, real power-loss validation, archive / backup tools, production monitoring |
+
+See [`docs/design-c++17.md`](docs/design-c++17.md) for the authoritative design and implementation status, and [`docs/roadmap.md`](docs/roadmap.md) for known gaps and priorities. [`docs/design.md`](docs/design.md) is deprecated; do not rely on it.
+
+## Build and test
+
+Requires CMake 3.15+ and a C++17 compiler. Fault injection is off by default; enable it explicitly to cover fault paths.
+
+```bash
+cmake -S . -B build -DENABLE_FAULT_INJECTOR=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Local full matrix (Debug/Release x injection ON/OFF + ASan, Windows Git Bash / Linux):
+
+```bash
+ci/run_checks.sh          # full matrix
+ci/run_checks.sh fast     # Debug x injection ON + ASan only
+```
+
+GitHub Actions runs the MSVC matrix on Windows, and ASan/UBSan plus TSAN on Linux. TSAN is Linux-only; the power-cut path is covered by the Windows and ASan jobs.
+
+## Quick start
+
+The low-level `WalEngine` API deals with log bytes only; it does not manage page contents:
+
+```cpp
+#include <cstring>
+#include <string_view>
+#include <vector>
+
+#include "wal/wal_engine.h"
+
+using namespace wal;
+
+static std::vector<std::byte> to_body(std::string_view s) {
+    std::vector<std::byte> out(s.size());
+    std::memcpy(out.data(), s.data(), s.size());
+    return out;
+}
+
+int main() {
+    WalEngine wal(WalOptions{"data/wal"});
+    if (!wal.open().ok()) return 1;
+
+    auto b = wal.append(RecordType::BEGIN, 1, kNullLsn, {});
+    if (!b.ok()) return 1;
+    auto u = wal.append(RecordType::UPDATE, 1, b.value(), to_body("hello"));
+    if (!u.ok()) return 1;
+    auto c = wal.append(RecordType::COMMIT, 1, u.value(), {});
+    if (!c.ok()) return 1;
+
+    // Durability point: OK means COMMIT and all preceding records are fsynced.
+    if (!wal.flush(c.value()).ok()) return 1;
+
+    // scan reads segment files, so only flushed records are visible.
+    auto recs = wal.scan(b.value(), c.value() + 1);
+    return recs.ok() ? 0 : 1;
+}
+```
+
+To modify data pages, do not hand-build `UPDATE` bodies. Use `Transaction::update()` with `BufferPool`, and pass a `LockManager` in concurrent scenarios. See [`include/wal/transaction.h`](include/wal/transaction.h) and [`tests/transaction_test.cpp`](tests/transaction_test.cpp).
+
+Only one `WalEngine` may point at a directory at a time: `DirLock` enforces exclusive directory access and explicitly rejects a second instance.
+
+## Repository layout
+
+```text
+include/wal/     Public headers
+src/             Engine implementation
+tests/           ctest cases (recovery, fault injection, power-cut, transactions, checkpoints, etc.)
+tests_verify/    Focused verification programs
+ci/run_checks.sh Local CI matrix
+docs/            Design, roadmap, reviews, and focused plans
+.github/         CI workflow and collaboration templates
+```
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md). Report security issues privately as described in [`SECURITY.md`](SECURITY.md); do not post exploit details in public issues.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
