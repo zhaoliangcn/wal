@@ -228,10 +228,12 @@ bool manifest_rewrite(const std::string& path,
     }
     io::close(fd);
 
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        if (err) *err = "manifest rename failed: " + ec.message();
+    // 走 io::rename_file 而不是 std::filesystem::rename：目录项操作必须
+    // 记进断电模拟层（roadmap 1.2），否则「rename 已生效但没持久」这条
+    // 路径（清单被回退成旧版本、.tmp 残留）永远测不到。
+    std::string rerr;
+    if (io::rename_file(tmp.c_str(), path.c_str(), &rerr) != 0) {
+        if (err) *err = "manifest rename failed: " + rerr;
         return false;
     }
     // rename 只改了目录项，rename 本身不持久：崩溃后可能看到旧清单（旧清单

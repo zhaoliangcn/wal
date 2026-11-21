@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
         return child_main(base, argc, argv);
     }
     ParentOptions opt;
-    opt.torn = TornSpec{};        // 默认模型：无撕裂
+    opt.spec = RunSpec{};         // 默认模型：无撕裂、目录项立即持久
     opt.policy = VerifyPolicy{};  // 显式损坏不算通过——本测试要求全可读
     return run_parent(argv[0], base, opt, "POWERCUT TESTS");
 }

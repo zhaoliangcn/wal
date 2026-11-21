@@ -147,6 +147,31 @@ inline uint64_t file_size_raw(int fd) {
 
 #endif  // _WIN32
 
+namespace wal {
+namespace io {
+
+// ---- 元数据原语（第 1 层补充；实现在 src/wal_io.cpp）---------------------
+//
+// 目录项操作（rename / unlink）此前由 manifest / seg_index / segment_manager
+// 直接调 std::filesystem，模型层完全看不到它们——与「WAL 记录写用
+// ::lseek + ::write 绕过模拟层」是同一类漏洞（roadmap 1.1 实际踩过）。
+// 统一收敛到这两个入口后，它们才能成为断电模型的观测点（roadmap 1.2）。
+//
+// 平台差异：`std::filesystem::rename` 在 Windows 上走
+// MoveFileExW(MOVEFILE_REPLACE_EXISTING)，会覆盖已存在的目标；CRT 的
+// `rename` 则会失败。实现放在 wal_io.cpp（只有那个 TU 引入 <windows.h>）。
+//
+// 返回 0 = 成功，-1 = 失败（err 非空时写入原因）。`remove_raw` 对
+// 「文件本就不存在」不报错，与 std::filesystem::remove 一致。
+int rename_raw(const char* from, const char* to, std::string* err = nullptr);
+int remove_raw(const char* path, std::string* err = nullptr);
+// 文件是否存在（不跟随打开，只查目录项）。meta 模式用它区分
+// 「open(O_CREAT) 新建了一个目录项」与「打开已有文件」。
+bool exists_raw(const char* path);
+
+}  // namespace io
+}  // namespace wal
+
 // ===========================================================================
 // 断电模拟层（第 2 层，仅 FAULT_INJECTOR 构建编译；用法见 tests/powercut_test.cpp）
 //
@@ -169,12 +194,39 @@ inline uint64_t file_size_raw(int fd) {
 // 撕裂。默认由 (seed, 事件号) 决定 —— 同一 seed 完全可复现；也可用
 // `fixed_prefix` 钉死某个长度做边界扫描。
 //
+// ## 元数据丢失模式（`power_sim_enable_meta`，对应 roadmap 1.2）
+//
+// 前两种模式都把 rename / unlink **立即持久**：断电后目录项变更全在。这是
+// 模型的一等偏差（现实中 POSIX 需要 fsync_dir、Windows 根本没有等价原语），
+// 于是「目录项持久性」此前零验证覆盖。
+//
+// meta 模式把 `io::rename_file` / `io::remove_file` / 新建文件的 open 纳入
+// 记账：每个操作**立即生效**（后续 open/stat/read 都能看见，与真实页缓存
+// 一致），同时记入该文件所属目录的「未持久操作表」；`io::fsync_dir(dir)`
+// 才把这张表清空（= 目录项持久点）。断电瞬间，所有未持久操作按**逆序撤销**
+// ——磁盘上呈现的世界就是「这些操作从未发生过」：
+//   · create 撤销 = 文件不存在（「目录项丢失等价于文件从未出现」）；
+//   · rename 撤销 = 目标恢复成旧内容、源文件仍在（.tmp 残留）；
+//   · unlink 撤销 = 文件又回来了（「删了但没持久」的真实形态）。
+//
+// `ignore_dir_sync=true` 把 fsync_dir 视为空操作，用来量化「Windows 上
+// kUnsupported / 调用方漏刷目录」的最坏后果（见 tests/meta_test.cpp 的说明）。
+//
 // **模型偏差（有意为之，解读测试结论时必须知道）**：
-//   · 元数据操作立即持久：rename / unlink / truncate / 目录项变更不丢失
+//   · 元数据操作默认立即持久：rename / unlink / truncate / 目录项变更不丢失
 //     （现实中 POSIX 需 fsync_dir、Windows 无等价原语——引擎已实现
 //     fsync_dir 调用链，但本模型证明不了目录项持久性，只验证数据一致性）；
+//     meta 模式才注入目录项丢失，三种模式互补而非替代；
 //   · 默认无 torn write（页级撕裂由 PageTrailer CRC 单独防御，torn segment
-//     tail 由段管理器单独防御）；torn 模式才注入，两者互补而非替代；
+//     tail 由段管理器单独防御）；torn 模式才注入；
+//   · **目录本身（mkdir）不在元数据模型内**：只覆盖文件级目录项
+//     （create / rename / unlink）。崩溃后「整个 wal 目录消失」这种形态
+//     需要父目录的持久性保证，属部署约定，不在本模型范围；
+//   · **对文件内容 fsync 不会让它的目录项持久**（严格 POSIX 口径：fsync(fd)
+//     只背书内容，目录项要 fsync_dir 才背书）。这是刻意的保守读法——ext4 /
+//     XFS 事实上会在 fsync 新文件时顺带提交目录项，把那个实现细节写进模型
+//     就等于替平台开脱，像「新建文件后忘了刷目录」这种真实缺口就测不出来了
+//     （FilePageStore 正是这么被抓住的，见 design §12.5）；
 //   · 绕过 wal::io 的写入（std:: 流、测试自管的 CRT 句柄）不经过模型；
 //   · close 不丢影子：真实 OS 的未刷页缓存在 fd 关闭后仍然存在，直到断电。
 // ===========================================================================
@@ -193,6 +245,22 @@ struct Run {
     std::vector<unsigned char> data;
 };
 
+// 一次元数据操作（meta 模式）。语义见文件头「元数据丢失模式」：
+// 立即生效、按目录记账、fsync_dir 才持久、断电时逆序撤销。
+//
+// `saved` 是**磁盘上**的旧内容（不是「磁盘 + 影子」的合并视图）：撤销
+// rename/unlink 恢复的是「崩溃前已经持久的那份字节」，把未 fsync 的影子
+// 内容也恢复出来会伪造出「断电后反而多了一段数据」的假象。
+struct MetaOp {
+    enum class Kind { kCreate, kRename, kUnlink };
+    Kind kind{Kind::kCreate};
+    std::string path;   // create / unlink：目标；rename：源
+    std::string to;     // rename：目标
+    std::string dir;    // 记账目录（fsync_dir 的持久化单位）
+    bool had_target{false};            // rename 覆盖了原已存在的目标
+    std::vector<unsigned char> saved;  // 被覆盖 / 被删除的磁盘内容
+};
+
 struct State {
     std::mutex mu;
     bool active{false};
@@ -204,6 +272,11 @@ struct State {
     bool torn{false};
     uint64_t torn_seed{1};
     size_t torn_fixed{0};
+    // 元数据丢失注入（见文件头的「元数据丢失模式」）
+    bool meta{false};
+    bool meta_ignore_dir_sync{false};
+    uint64_t meta_ops{0};          // 纳入记账的元数据操作数
+    uint64_t meta_rolled_back{0};  // 断电时被撤销的元数据操作数
     std::map<int, std::string> fd_path;                    // fd → 打开路径
     std::map<std::string, std::vector<Run>> pend;          // 路径 → 未 fsync 写序
     // 路径 → 未 fsync 的「向扩展方向 truncate」。真实文件系统上 ftruncate
@@ -211,6 +284,8 @@ struct State {
     // truncate_raw 会把扩展出来的零字节立即写进磁盘，让「段头尚未持久」
     // 的崩溃残留段（S4 场景）被误判成「32 字节全零的坏段头」。
     std::map<std::string, uint64_t> pend_size;
+    // 目录 → 未 fsync_dir 的元数据操作（按发生顺序；撤销时逆序）
+    std::map<std::string, std::vector<MetaOp>> pend_meta;
 
     // 事件计数。返回 true = 应当在此刻断电。
     bool tick() {
@@ -261,6 +336,100 @@ struct State {
         const Run& last = runs.back();
         torn_write(fd, last.data.data(), last.data.size(), last.off);
     }
+    // ---- 元数据模型：目录 / 内容 / 撤销 -------------------------------
+    //
+    // 目录名按**字符串**切分并归一化，而不是 std::filesystem::path：后者在
+    // Windows 上把分隔符转成反斜杠，会让「rename 记在 "x/wal"、
+    // fsync_dir 传 "x\wal"」两边键不相等，整张未持久表永远清不掉。
+    static std::string normalize(std::string p) {
+        for (char& c : p) {
+            if (c == '\\') c = '/';
+        }
+        size_t n = p.size();
+        while (n > 1 && p[n - 1] == '/') --n;
+        p.resize(n);
+        return p;
+    }
+    static std::string dir_of(const std::string& path) {
+        const size_t pos = path.find_last_of("/\\");
+        if (pos == std::string::npos) return std::string(".");
+        return normalize(path.substr(0, pos));
+    }
+    // 读「磁盘上」的内容（raw，不经影子）。文件不存在返回 false。
+    static bool read_disk(const std::string& path,
+                          std::vector<unsigned char>* out) {
+        const int fd = open_rd_raw(path.c_str());
+        if (fd < 0) return false;
+        const uint64_t n = file_size_raw(fd);
+        // 防御：只备份小文件。段文件上限是 segment_capacity（默认 64MB），
+        // 超过就不备份——此时撤销会退化为「文件不存在」，宁可少覆盖也不能
+        // 因为一次 undo 把内存打爆。
+        if (n > (128ull << 20)) {
+            close_raw(fd);
+            return false;
+        }
+        out->assign(static_cast<size_t>(n), 0);
+        const bool ok = n == 0 || pread_raw(fd, out->data(), out->size(), 0) ==
+                                    static_cast<ssize_t>(n);
+        close_raw(fd);
+        return ok;
+    }
+    static void restore_file(const std::string& path,
+                             const std::vector<unsigned char>& content) {
+        const int fd = open_rw_raw(path.c_str());
+        if (fd < 0) return;
+        if (!content.empty()) {
+            pwrite_raw(fd, content.data(), content.size(), 0);
+        }
+        truncate_raw(fd, content.size());
+        fsync_raw(fd);
+        close_raw(fd);
+    }
+    void meta_undo_one(const MetaOp& op) {
+        switch (op.kind) {
+            case MetaOp::Kind::kCreate:
+                // 「文件从未出现」：目录项丢失 = 这个名字不存在。
+                remove_raw(op.path.c_str());
+                break;
+            case MetaOp::Kind::kRename:
+                // 先把新内容搬回源名（.tmp 残留），再恢复被覆盖的旧内容。
+                rename_raw(op.to.c_str(), op.path.c_str());
+                if (op.had_target) restore_file(op.to, op.saved);
+                break;
+            case MetaOp::Kind::kUnlink:
+                // 「删了但没持久」：文件又回来了，内容就是删除前那份。
+                restore_file(op.path, op.saved);
+                break;
+        }
+        ++meta_rolled_back;
+        if (trace) {
+            std::fprintf(stderr, "  META_UNDO %d %s\n",
+                         static_cast<int>(op.kind), op.path.c_str());
+        }
+    }
+    void meta_rollback_all() {
+        for (auto& kv : pend_meta) {
+            std::vector<MetaOp>& ops = kv.second;
+            for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
+                meta_undo_one(*it);
+            }
+        }
+        pend_meta.clear();
+    }
+    // 断电：影子丢弃（进程退出即丢），目录项按模型回退。
+    //
+    // meta 模式下先**关掉所有已知 fd** 再撤销：Windows 上仍被打开的目录项
+    // 既不能删除也不能重命名（`_open` 不带 FILE_SHARE_DELETE），而真实断电
+    // 里进程一死 fd 就全关了。不先关，create/unlink 的撤销会静默失败，测试
+    // 看上去覆盖了目录项丢失、实际只覆盖了「文件还在」那一半。
+    [[noreturn]] void crash_now() {
+        if (meta) {
+            for (const auto& kv : fd_path) close_raw(kv.first);
+            fd_path.clear();
+            meta_rollback_all();
+        }
+        _exit(70);
+    }
     void trace_ev(const char* kind, const std::string& path, uint64_t off,
                   size_t n, const unsigned char* data = nullptr) {
         if (!trace) return;
@@ -283,7 +452,7 @@ inline State& state() {
 // 断电：影子本来就是内存，进程退出即丢弃。**绝不**运行 atexit / 析构 /
 // CRT 缓冲清理——那些会把「未 fsync」的数据偷偷落盘，模拟就失效了。
 // 退出码 70 供驱动进程区分「断电」与「正常完成 / 异常」。
-[[noreturn]] inline void crash() { _exit(70); }
+// 真正被调用的入口是 State::crash_now()（它还要先回退目录项），见下。
 
 }  // namespace powersim
 
@@ -314,6 +483,9 @@ inline void power_sim_enable(uint64_t crash_at_event) {
     s.torn = false;           // 默认无撕裂，行为与本函数引入时完全一致
     s.torn_seed = 1;
     s.torn_fixed = 0;
+    s.meta = false;           // 默认无元数据丢失（目录项立即持久），同上
+    s.meta_ignore_dir_sync = false;
+    s.pend_meta.clear();
     powersim::read_trace_env(s);
 }
 
@@ -329,7 +501,54 @@ inline void power_sim_enable_torn(uint64_t crash_at_event, uint64_t seed,
     s.torn = true;
     s.torn_seed = (seed == 0) ? 1 : seed;
     s.torn_fixed = fixed_prefix;
+    s.meta = false;
+    s.meta_ignore_dir_sync = false;
+    s.pend_meta.clear();
     powersim::read_trace_env(s);
+}
+
+// 启用断电模拟 + 元数据丢失注入（roadmap 1.2）。文件内容仍按默认模型
+// （无撕裂）处理：目录项丢失与数据撕裂是两个独立的故障维度，混在一起
+// 跑会让「恢复失败」的归因重新变模糊（1.1 的结论正是靠把两者分开才
+// 得到「34 次全部来自页撕裂」）。
+//
+// ignore_dir_sync=true：把 io::fsync_dir 一律当空操作——用来量化
+// 「Windows 上 kUnsupported（或调用方漏刷目录）」的最坏后果。
+inline void power_sim_enable_meta(uint64_t crash_at_event,
+                                  bool ignore_dir_sync = false) {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.active = true;
+    s.crash_at = crash_at_event;
+    s.counter = 0;
+    s.torn = false;
+    s.torn_seed = 1;
+    s.torn_fixed = 0;
+    s.meta = true;
+    s.meta_ignore_dir_sync = ignore_dir_sync;
+    s.meta_ops = 0;
+    s.meta_rolled_back = 0;
+    s.pend_meta.clear();
+    powersim::read_trace_env(s);
+}
+
+inline bool power_sim_meta_enabled() {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.meta;
+}
+
+// 已被纳入记账的元数据操作数 / 最后一次断电回退的操作数。
+inline uint64_t power_sim_meta_ops() {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.meta_ops;
+}
+
+inline uint64_t power_sim_meta_rolled_back() {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.meta_rolled_back;
 }
 
 inline bool power_sim_torn_enabled() {
@@ -389,7 +608,7 @@ inline ssize_t hook_pwrite(int fd, const void* buf, size_t n, uint64_t off) {
         } else {
             s.trace_ev("PWRITE", pit->second, off, n, b);
         }
-        crash();
+        s.crash_now();
     }
     s.trace_ev("PWRITE", pit->second, off, n, b);
     return static_cast<ssize_t>(n);
@@ -456,7 +675,7 @@ inline int hook_fsync(int fd) {
                     s.torn_flush_queue(fd, pit->second);
                 }
             }
-            crash();
+            s.crash_now();
         }
         s.trace_ev("FSYNC", s.fd_path.count(fd) ? s.fd_path[fd] : "?", 0, 0);
         const auto pit = s.fd_path.find(fd);
@@ -485,7 +704,7 @@ inline int hook_truncate(int fd, uint64_t off) {
     {
         std::lock_guard<std::mutex> lk(s.mu);
         if (!s.active) return -2;
-        if (s.tick()) crash();
+        if (s.tick()) s.crash_now();
         const auto pit = s.fd_path.find(fd);
         if (pit != s.fd_path.end()) {
             const auto rit = s.pend.find(pit->second);
@@ -543,6 +762,104 @@ inline uint64_t hook_file_size(int fd, uint64_t real_size) {
     return sz;
 }
 
+// ---- 元数据模型（roadmap 1.2）----------------------------------------
+
+struct MetaMode {
+    bool on{false};
+    bool ignore_dir_sync{false};
+};
+
+inline MetaMode meta_mode() {
+    auto& s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return MetaMode{s.active && s.meta, s.meta_ignore_dir_sync};
+}
+
+// 真正动手**之前**把撤销所需的旧内容抓下来（rename 覆盖目标不可逆，
+// unlink 之后内容也读不回来，只能提前备份）。
+inline void meta_prepare_rename(const std::string& from, const std::string& to,
+                                MetaOp* op) {
+    op->kind = MetaOp::Kind::kRename;
+    op->path = from;
+    op->to = to;
+    op->dir = State::dir_of(from);
+    op->had_target = State::read_disk(to, &op->saved);
+}
+
+inline void meta_prepare_remove(const std::string& path, MetaOp* op) {
+    op->kind = MetaOp::Kind::kUnlink;
+    op->path = path;
+    op->dir = State::dir_of(path);
+    State::read_disk(path, &op->saved);
+}
+
+// 操作已成功执行：记账，并把该目录的「未持久窗口」再推进一步。
+// 影子写序必须跟着文件走（rename）或消失（unlink），否则后续 pread 会把
+// 新内容合并到已经不存在的路径上，读己之写立刻失真。
+inline void meta_publish(MetaOp op) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.active || !s.meta) return;
+    if (op.kind == MetaOp::Kind::kRename) {
+        const auto it = s.pend.find(op.path);
+        if (it != s.pend.end()) {
+            s.pend[op.to] = std::move(it->second);
+            s.pend.erase(it);
+        }
+        const auto si = s.pend_size.find(op.path);
+        if (si != s.pend_size.end()) {
+            s.pend_size[op.to] = si->second;
+            s.pend_size.erase(si);
+        }
+        // fd → 路径也要跟着改：rename 之后仍持有 fd 的调用方再 pwrite，
+        // 数据必须记在新名字下，否则「读己之写」会落在已经不存在的路径上。
+        for (auto& kv : s.fd_path) {
+            if (kv.second == op.path) kv.second = op.to;
+        }
+    } else if (op.kind == MetaOp::Kind::kUnlink) {
+        s.pend.erase(op.path);
+        s.pend_size.erase(op.path);
+    }
+    s.trace_ev(op.kind == MetaOp::Kind::kRename
+                   ? "RENAME"
+                   : (op.kind == MetaOp::Kind::kUnlink ? "UNLINK" : "CREATE"),
+               op.path, 0, op.saved.size());
+    s.pend_meta[op.dir].push_back(std::move(op));
+    ++s.meta_ops;
+    if (s.tick()) s.crash_now();
+}
+
+// open_rw 新建了一个目录项。
+inline void hook_meta_create(const std::string& path) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.active || !s.meta) return;
+    MetaOp op;
+    op.kind = MetaOp::Kind::kCreate;
+    op.path = path;
+    op.dir = State::dir_of(path);
+    s.trace_ev("CREATE", path, 0, 0);
+    s.pend_meta[op.dir].push_back(std::move(op));
+    ++s.meta_ops;
+    if (s.tick()) s.crash_now();
+}
+
+// fsync_dir 的模型接管。persisted=false 表示这次刷目录没有产生持久化效果
+// （Windows kUnsupported，或 ignore_dir_sync 的最坏情况）——该目录下的
+// 未持久操作**继续可丢**。
+//
+// 顺序：先清算再 tick。断电正好落在 fsync_dir 这个事件上时取「刷成功了」
+// 这条分支；「刷到一半」那条分支由**前一个**事件（操作还挂在表里）覆盖，
+// 两个分支都在逐点扫描的范围里，不会漏。
+inline void hook_dir_sync(const std::string& dir_path, bool persisted) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.active || !s.meta) return;
+    s.trace_ev(persisted ? "FSYNCDIR" : "FSYNCDIR_NOOP", dir_path, 0, 0);
+    if (persisted) s.pend_meta.erase(State::normalize(dir_path));
+    if (s.tick()) s.crash_now();
+}
+
 }  // namespace powersim
 
 // ---- 公共入口（第 3 层）：FAULT_INJECTOR 构建走模拟层 ------------------
@@ -560,7 +877,12 @@ inline int fsync(int fd) {
     return hooked == -2 ? fsync_raw(fd) : hooked;
 }
 inline int open_rw(const char* path) {
+    // meta 模式：open(O_CREAT) 可能新建一个目录项，这件事必须在 open **之前**
+    // 判定——open 之后「新建」与「已存在」就无法区分了。
+    const bool meta_on = powersim::meta_mode().on;
+    const bool existed = !meta_on || exists_raw(path);
     const int fd = open_rw_raw(path);
+    if (fd >= 0 && !existed) powersim::hook_meta_create(path);
     powersim::note_open(fd, path);
     return fd;
 }
@@ -568,6 +890,23 @@ inline int open_rd(const char* path) {
     const int fd = open_rd_raw(path);
     powersim::note_open(fd, path);
     return fd;
+}
+inline int rename_file(const char* from, const char* to,
+                       std::string* err = nullptr) {
+    const powersim::MetaMode mode = powersim::meta_mode();
+    powersim::MetaOp op;
+    if (mode.on) powersim::meta_prepare_rename(from, to, &op);
+    const int rc = rename_raw(from, to, err);
+    if (mode.on && rc == 0) powersim::meta_publish(std::move(op));
+    return rc;
+}
+inline int remove_file(const char* path, std::string* err = nullptr) {
+    const powersim::MetaMode mode = powersim::meta_mode();
+    powersim::MetaOp op;
+    if (mode.on) powersim::meta_prepare_remove(path, &op);
+    const int rc = remove_raw(path, err);
+    if (mode.on && rc == 0) powersim::meta_publish(std::move(op));
+    return rc;
 }
 inline int truncate(int fd, uint64_t off) {
     const int hooked = powersim::hook_truncate(fd, off);
@@ -598,6 +937,13 @@ inline ssize_t pwrite(int fd, const void* buf, size_t n, uint64_t off) {
 inline int fsync(int fd) { return fsync_raw(fd); }
 inline int open_rw(const char* path) { return open_rw_raw(path); }
 inline int open_rd(const char* path) { return open_rd_raw(path); }
+inline int rename_file(const char* from, const char* to,
+                       std::string* err = nullptr) {
+    return rename_raw(from, to, err);
+}
+inline int remove_file(const char* path, std::string* err = nullptr) {
+    return remove_raw(path, err);
+}
 inline int truncate(int fd, uint64_t off) { return truncate_raw(fd, off); }
 inline void close(int fd) { close_raw(fd); }
 inline uint64_t file_size(int fd) { return file_size_raw(fd); }

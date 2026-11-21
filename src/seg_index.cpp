@@ -9,8 +9,6 @@
 #include "wal/crc32c.h"
 #include "wal/wal_io.h"
 
-namespace fs = std::filesystem;
-
 namespace wal {
 
 namespace {
@@ -72,15 +70,13 @@ bool seg_index_write(const std::string& path, uint64_t seg_no,
     io::close(fd);
     if (n != static_cast<ssize_t>(buf.size())) {
         if (err) *err = "short write: " + tmp;
-        std::error_code ec;
-        fs::remove(tmp, ec);
+        io::remove_file(tmp.c_str());
         return false;
     }
-    std::error_code ec;
-    fs::rename(tmp, path, ec);
-    if (ec) {
+    // 目录项操作统一走 io::（可被断电模拟层观测，见 roadmap 1.2）
+    if (io::rename_file(tmp.c_str(), path.c_str()) != 0) {
         if (err) *err = "rename failed: " + tmp + " -> " + path;
-        fs::remove(tmp, ec);
+        io::remove_file(tmp.c_str());
         return false;
     }
     return true;
@@ -179,8 +175,7 @@ bool seg_index_seek(const SegIndexEntries& entries, Lsn lsn,
 }
 
 void seg_index_remove(const std::string& path) {
-    std::error_code ec;
-    fs::remove(path, ec);
+    io::remove_file(path.c_str());
 }
 
 }  // namespace wal

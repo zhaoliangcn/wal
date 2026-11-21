@@ -16,6 +16,7 @@
 
 #ifdef FAULT_INJECTOR
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -142,10 +143,34 @@ struct TornSpec {
     size_t fixed_prefix{0};   // >0 = 钉死前缀长度（边界扫描）
 };
 
+// 元数据丢失模型（roadmap 1.2）。enabled 时 rename / unlink / 新建文件都
+// 记入「未持久目录项表」，只有 fsync_dir 才清算；断电时逆序撤销。
+struct MetaSpec {
+    bool enabled{false};
+    // 把 fsync_dir 一律当空操作：量化「Windows kUnsupported / 漏刷目录」
+    // 的最坏后果（设计上不属于「必须通过」的口径，见 meta_test.cpp）。
+    bool ignore_dir_sync{false};
+};
+
+// 一次子进程运行的完整规格：故障模型 + 工作负载形状。
+//
+// 工作负载形状也必须显式传下去，否则「父进程以为在测滚动/回收，子进程
+// 其实只跑了单段」这种半新半旧的状态没人能发现。
+struct RunSpec {
+    TornSpec torn;
+    MetaSpec meta;
+    // 单段字节容量（0 = 引擎默认 64MB）。meta 模式用小容量强制段滚动，
+    // 才能覆盖「新段创建 + 清单追加 + 边车 rename」。
+    uint64_t segment_capacity{0};
+    // 每个检查点之后做一次段回收（discard_before）——这是唯一会触发
+    // unlink 与「清单 rename 覆盖已存在目标」的路径。
+    bool exercise_discard{false};
+};
+
 // 子进程：跑工作负载，在第 crash_at 个模拟事件断电（或正常完成）。
 // 返回 0 = 正常跑完（已把事件总数写进意图日志），kExitCrash = 断电。
 inline int run_child(const std::string& base, uint64_t crash_at,
-                     const std::string& intent_path, const TornSpec& torn) {
+                     const std::string& intent_path, const RunSpec& spec) {
     std::error_code ec;
     std::filesystem::remove_all(base, ec);
     std::filesystem::create_directories(base, ec);
@@ -160,13 +185,19 @@ inline int run_child(const std::string& base, uint64_t crash_at,
 
     // 断电模拟必须先于引擎打开：目录锁、段文件、manifest、页文件的每一次
     // I/O 都要经过模型。
-    if (torn.enabled) {
-        wal::io::power_sim_enable_torn(crash_at, torn.seed, torn.fixed_prefix);
+    if (spec.meta.enabled) {
+        wal::io::power_sim_enable_meta(crash_at, spec.meta.ignore_dir_sync);
+    } else if (spec.torn.enabled) {
+        wal::io::power_sim_enable_torn(crash_at, spec.torn.seed,
+                                       spec.torn.fixed_prefix);
     } else {
         wal::io::power_sim_enable(crash_at);
     }
 
-    WalEngine wal({base + "/wal"});
+    WalOptions wopt;
+    wopt.dir = base + "/wal";
+    wopt.segment_capacity = spec.segment_capacity;
+    WalEngine wal(wopt);
     if (!wal.open().ok()) {
         std::fprintf(stderr, "child: engine open failed\n");
         return 2;
@@ -174,6 +205,25 @@ inline int run_child(const std::string& base, uint64_t crash_at,
     auto store =
         std::unique_ptr<PageStore>(new FilePageStore(base + "/pages.dat"));
     BufferPool pool(std::move(store), BufferPoolOptions{8});
+
+    // 回收是唯一会产生 unlink + 「清单 rename 覆盖已存在目标」的操作。
+    // 水位取「刚做完检查点后的 durable LSN」：检查点已刷完脏页、ATT/DPT
+    // 自包含，比它更老的整段对它没有用处。
+    auto maybe_reclaim = [&](const char* why) -> bool {
+        if (!spec.exercise_discard) return true;
+        const Lsn wm = wal.durable_lsn();
+        if (wm <= 1) return true;
+        const auto r = wal.discard_before(wm);
+        if (!r.ok()) {
+            // 回收失败不静默跳过：静默会让「工作负载其实没覆盖 unlink」
+            // 这件事伪装成通过。
+            std::fprintf(stderr, "child: discard_before(%llu) failed at %s: %s\n",
+                         static_cast<unsigned long long>(wm), why,
+                         r.error().c_str());
+            return false;
+        }
+        return true;
+    };
 
     // 初始页内容 + 起步检查点（recover 的硬前提）
     for (int p = 1; p <= kPages; ++p) {
@@ -186,6 +236,7 @@ inline int run_child(const std::string& base, uint64_t crash_at,
     }
     if (!pool.flush_dirty(wal).ok()) return 2;
     if (!create_checkpoint(wal, pool).ok()) return 2;
+    if (!maybe_reclaim("init")) return 2;
 
     IntentLog intent(intent_path);
     if (!intent.ok()) return 2;
@@ -216,6 +267,7 @@ inline int run_child(const std::string& base, uint64_t crash_at,
             if (!txn.abort().ok()) return 2;
             if (t % 6 == 4) {
                 if (!create_checkpoint(wal, pool).ok()) return 2;
+                if (!maybe_reclaim("abort-ckpt")) return 2;
             }
             continue;
         }
@@ -228,10 +280,12 @@ inline int run_child(const std::string& base, uint64_t crash_at,
         intent.record_commit(static_cast<int>(page), value);
         if (t % 6 == 3) {
             if (!create_checkpoint(wal, pool).ok()) return 2;
+            if (!maybe_reclaim("txn-ckpt")) return 2;
         }
     }
 
     if (!create_checkpoint(wal, pool).ok()) return 2;
+    if (!maybe_reclaim("final")) return 2;
 
     // 工作负载完整跑完且未触发断电：报告事件总数，供父进程收敛
     std::FILE* f = std::fopen(intent_path.c_str(), "ab");
@@ -437,7 +491,9 @@ inline void verify_after_crash(const std::string& data_dir,
 // ---- 驱动（父进程）-------------------------------------------------------
 
 struct ParentOptions {
-    TornSpec torn;
+    // 故障模型 + 工作负载形状。子进程必须拿到与父进程**完全一致**的一份，
+    // 否则父进程以为在测滚动/回收、子进程其实跑的是另一套。
+    RunSpec spec;
     VerifyPolicy policy;
     // 非空时，从主循环的断电点里**均匀取** sweep_id_count 个，按每个前缀
     // 长度各跑一遍——钉死前缀做边界扫描（撕裂落在哪里最危险，单靠随机
@@ -448,16 +504,56 @@ struct ParentOptions {
     size_t sweep_id_count{8};
 };
 
-// 起一个子进程跑工作负载。torn 参数经命令行下传（argv[4]=seed,
-// argv[5]=prefix），因为子进程是独立进程，拿不到父进程的内存状态。
-inline int run_one_child(const char* self_exe, const std::string& base,
-                         uint64_t id, const TornSpec& torn) {
-    std::string cmd = std::string("\"") + self_exe + "\" " + base + " child " +
-                      std::to_string(id) + " " + base + "/intent.txt";
-    if (torn.enabled) {
-        cmd += " " + std::to_string(torn.seed) + " " +
-               std::to_string(torn.fixed_prefix);
+// 子进程命令行尾部用**自描述的 key=value**，不用位置参数。
+//
+// 位置参数一旦错位就会静默测错东西：roadmap 1.1 实际踩过一次——把 argv[4]
+// （意图日志路径）当成 torn seed 读，得到 0，于是 argv[5] 的 seed 被当成
+// fixed_prefix 夹到 n-1，所有断电点都只撕裂最后 1 字节，测试全绿但什么都
+// 没测到。key=value 让「以后增删字段」不会移动已有字段的含义。
+inline std::string spec_args(const RunSpec& s) {
+    return "torn=" + std::to_string(s.torn.enabled ? 1 : 0) +
+           " seed=" + std::to_string(s.torn.seed) +
+           " prefix=" + std::to_string(s.torn.fixed_prefix) +
+           " meta=" + std::to_string(s.meta.enabled ? 1 : 0) +
+           " ignoredirsync=" + std::to_string(s.meta.ignore_dir_sync ? 1 : 0) +
+           " cap=" + std::to_string(s.segment_capacity) +
+           " discard=" + std::to_string(s.exercise_discard ? 1 : 0);
+}
+
+inline bool read_kv(const char* arg, const char* key, uint64_t* out) {
+    const size_t n = std::strlen(key);
+    if (std::strncmp(arg, key, n) != 0 || arg[n] != '=') return false;
+    *out = std::strtoull(arg + n + 1, nullptr, 10);
+    return true;
+}
+
+inline void parse_spec_args(int argc, char** argv, RunSpec* s) {
+    for (int i = 5; i < argc; ++i) {   // [1]=base [2]=child [3]=id [4]=intent
+        uint64_t v = 0;
+        if (read_kv(argv[i], "torn", &v)) {
+            s->torn.enabled = v != 0;
+        } else if (read_kv(argv[i], "seed", &v)) {
+            s->torn.seed = (v == 0) ? 1 : v;
+        } else if (read_kv(argv[i], "prefix", &v)) {
+            s->torn.fixed_prefix = static_cast<size_t>(v);
+        } else if (read_kv(argv[i], "meta", &v)) {
+            s->meta.enabled = v != 0;
+        } else if (read_kv(argv[i], "ignoredirsync", &v)) {
+            s->meta.ignore_dir_sync = v != 0;
+        } else if (read_kv(argv[i], "cap", &v)) {
+            s->segment_capacity = v;
+        } else if (read_kv(argv[i], "discard", &v)) {
+            s->exercise_discard = v != 0;
+        }
     }
+}
+
+// 起一个子进程跑工作负载。
+inline int run_one_child(const char* self_exe, const std::string& base,
+                         uint64_t id, const RunSpec& spec) {
+    std::string cmd = std::string("\"") + self_exe + "\" " + base + " child " +
+                      std::to_string(id) + " " + base + "/intent.txt " +
+                      spec_args(spec);
 #ifdef _WIN32
     cmd += " > nul 2>&1";
 #else
@@ -469,20 +565,9 @@ inline int run_one_child(const char* self_exe, const std::string& base,
 // 子进程入口的公共解析：argc/argv 来自 main。
 inline int child_main(const std::string& base, int argc, char** argv) {
     const uint64_t crash_at = std::strtoull(argv[3], nullptr, 10);
-    // argv[4] 是 intent_path（run_child 内部按 base 自己拼，这里不用它）。
-    // **刀口**：torn 的两个参数从 argv[5] 起，不是 argv[4]——把 argv[4]
-    // 当 seed 读会得到 0（路径不是数字），进而把 argv[5] 的 seed 值当成
-    // fixed_prefix，被夹到 n-1，于是所有断电点都只撕裂最后 1 字节，
-    // 测试看着全绿但什么都没测到（已踩过）。
-    TornSpec torn;
-    if (argc > 6) {   // argv[5]=seed, argv[6]=fixed_prefix
-        torn.enabled = true;
-        const uint64_t seed = std::strtoull(argv[5], nullptr, 10);
-        torn.seed = (seed == 0) ? 1 : seed;
-        torn.fixed_prefix =
-            static_cast<size_t>(std::strtoull(argv[6], nullptr, 10));
-    }
-    return run_child(base + "/workload", crash_at, base + "/intent.txt", torn);
+    RunSpec spec;
+    parse_spec_args(argc, argv, &spec);
+    return run_child(base + "/workload", crash_at, base + "/intent.txt", spec);
 }
 
 inline void print_stats(const Stats& s) {
@@ -512,9 +597,27 @@ inline int run_parent(const char* self_exe, const std::string& base,
     int checks_failed = 0;
     uint64_t total_events = 0;
 
+    // 复现单个失败点：WAL_SWEEP_IDS="12,47" 只跑列出的断电点。
+    // 没有它，复现一次失败要重跑全部数百个点（本机每个点都要跑完整工作负载，
+    // 是分钟级），实际结果就是「没人去复现」。
+    std::vector<uint64_t> only;
+    if (const char* e = std::getenv("WAL_SWEEP_IDS")) {
+        const char* p = e;
+        while (*p != '\0') {
+            const unsigned long long v = std::strtoull(p, const_cast<char**>(&p), 10);
+            if (v != 0) only.push_back(v);
+            while (*p == ',' || *p == ' ') ++p;
+        }
+    }
+
     std::printf("%s\n", banner);
     for (uint64_t id = 1; id <= 100000; ++id) {
-        const int rc = run_one_child(self_exe, base, id, opt.torn);
+        if (!only.empty() && id > *std::max_element(only.begin(), only.end())) break;
+        if (!only.empty() &&
+            std::find(only.begin(), only.end(), id) == only.end()) {
+            continue;
+        }
+        const int rc = run_one_child(self_exe, base, id, opt.spec);
 
         if (rc == 0) {
             // 正常完成：读出事件总数，测试收敛
@@ -551,7 +654,7 @@ inline int run_parent(const char* self_exe, const std::string& base,
         break;
     }
 
-    if (total_events == 0) {
+    if (total_events == 0 && only.empty()) {
         std::fprintf(stderr,
                      "workload never completed — event accounting broken?\n");
         ++checks_failed;
@@ -570,10 +673,10 @@ inline int run_parent(const char* self_exe, const std::string& base,
         for (const size_t prefix : opt.sweep_prefixes) {
             uint64_t done = 0;
             for (const uint64_t id : ids) {
-                TornSpec t = opt.torn;
-                t.enabled = true;
-                t.fixed_prefix = prefix;
-                const int rc = run_one_child(self_exe, base, id, t);
+                RunSpec s = opt.spec;
+                s.torn.enabled = true;
+                s.torn.fixed_prefix = prefix;
+                const int rc = run_one_child(self_exe, base, id, s);
                 if (rc == 0) continue;   // 该 id 恰好没断电（事件变少）
                 if (rc != kExitCrash) {
                     std::fprintf(stderr,

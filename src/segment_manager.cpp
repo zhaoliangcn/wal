@@ -1024,14 +1024,18 @@ Result<size_t> SegmentManager::discard_before(Lsn lsn) {
     //（回收少做一点），绝不会让下次 open 拒绝启动。
 
     for (const uint64_t seg : doomed) {
-        std::error_code ec;
-        fs::remove(dir_ + "/" + segment_filename(seg), ec);
-        if (ec) {
+        // 目录项操作统一走 io::remove_file（可被断电模拟层观测/回退，
+        // 见 roadmap 1.2）：段文件「删了但没持久」是真实故障形态，
+        // 恢复必须能容忍它复活。
+        std::string rerr;
+        if (io::remove_file((dir_ + "/" + segment_filename(seg)).c_str(),
+                            &rerr) != 0) {
             // 段文件删不掉（例如仍被外部进程打开）必须报错。
             // 静默跳过会让「目录里少了文件但清单还记着」，下次 open
             // 就会因「清单说有、文件没有」而拒绝启动。
             return Result<size_t>::Err("remove segment failed: " +
-                                       segment_filename(seg));
+                                       segment_filename(seg) + " (" + rerr +
+                                       ")");
         }
         // 边车索引必须与段文件同生共死
         seg_index_remove(dir_ + "/" + seg_index_filename(seg));
@@ -1122,15 +1126,17 @@ Status SegmentManager::truncate(Lsn lsn) {
     // 语义一致），绝不会让 WAL 打不开。
 
     for (const uint64_t seg : doomed) {
-        std::error_code ec;
-        fs::remove(dir_ + "/" + segment_filename(seg), ec);
+        // 同 discard_before：目录项删除必须经过模拟层（roadmap 1.2）。
+        std::string rerr;
+        const int rr =
+            io::remove_file((dir_ + "/" + segment_filename(seg)).c_str(), &rerr);
         // 边车索引必须与段文件同生共死：段没了索引留着，会让 read_range
         // 以为还有历史段可读（实际是段缺失报错），或读到已删除的偏移。
         seg_index_remove(dir_ + "/" + seg_index_filename(seg));
         hist_index_.erase(seg);
-        if (ec) {
+        if (rr != 0) {
             return Status::Err("remove segment failed: " +
-                               segment_filename(seg));
+                               segment_filename(seg) + " (" + rerr + ")");
         }
     }
 

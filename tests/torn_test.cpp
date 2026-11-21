@@ -50,8 +50,8 @@ int main(int argc, char** argv) {
     }
 
     ParentOptions opt;
-    opt.torn.enabled = true;
-    opt.torn.seed = seed;
+    opt.spec.torn.enabled = true;
+    opt.spec.torn.seed = seed;
     opt.policy.allow_explicit_corruption = true;
 
     // 边界前缀。1/2/3 打在记录头 magic 里；47/48/49 打在 48 字节记录头
