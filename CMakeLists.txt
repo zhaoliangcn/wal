@@ -15,12 +15,11 @@ else()
 endif()
 
 # 可选 sanitizer
-option(ENABLE_ASAN "Enable AddressSanitizer" OFF)
+# **不要在这里用 add_link_options 加 -fsanitize**：clang-cl / MSVC 的链接器是
+# link.exe 风格的，会把 `-fsanitize=address,undefined` 当成一个待打开的文件
+# 而报 `could not open '/fsanitize=address'`。插桩选项一律走下面按编译器
+# 分支的 target_*_options（ENABLE_ASAN 在 core 库上以 PUBLIC 传播）。
 option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
-if(ENABLE_ASAN)
-    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
-    add_link_options(-fsanitize=address,undefined)
-endif()
 if(ENABLE_TSAN)
     add_compile_options(-fsanitize=thread -fno-omit-frame-pointer)
     add_link_options(-fsanitize=thread)
