@@ -34,6 +34,96 @@ std::string io_err_str(const std::string& what, const std::string& path) {
 
 std::string offset_str(uint64_t off) { return std::to_string(off); }
 
+// 诊断开关：关闭顺序读缓冲，回到「每条记录两次 pread」的旧路径。
+// 只为 A/B 取证存在（roadmap 2.3），不是受支持的配置。
+bool env_set(const char* name) {
+    char buf[8] = {0};
+    size_t len = 0;
+#if defined(_MSC_VER)
+    if (getenv_s(&len, buf, sizeof(buf), name) != 0) return false;
+#else
+    const char* v = std::getenv(name);
+    if (v != nullptr) {
+        std::snprintf(buf, sizeof(buf), "%s", v);
+        len = std::strlen(buf);
+    }
+#endif
+    if (len == 0 || buf[0] == '\0') return false;
+    // 与工程其他开关一致：只认 "0"/"false"/空为假，其余一律视为真
+    return !(len == 1 && (buf[0] == '0')) && !(buf[0] == 'f' && buf[1] == 'a');
+}
+
+// 顺序读缓冲的单块大小。取 32 KiB 的理由：
+//   · 一条 UPDATE 记录约 60–100 字节 → 一块装 300–500 条，把「每条 2 次
+//     pread」压成「每块 1 次」；
+//   · 同时它是「随机单条读」的最坏过读量（32 KiB），在页缓存里可以忽略。
+// 记录体超过块大小时按需从该记录起点重读，不影响正确性。
+constexpr uint64_t kReadChunkSize = 32 * 1024;
+
+// 记录读缓冲：把「头 + 体」两次 pread 合并成一次块读。
+//
+// 语义与逐条 pread 完全一致——read() 返回 false 就是「这段字节没读全」，
+// 调用方照旧按 torn-tail / 真实损坏分支处理。它只是把系统调用次数降下来，
+// 不改变任何判据。
+class RecordReader {
+public:
+    RecordReader(int fd, uint64_t size, bool buffered,
+                 std::atomic<uint64_t>* preads, std::atomic<uint64_t>* bytes)
+        : fd_(fd), size_(size), buffered_(buffered),
+          preads_(preads), bytes_(bytes) {}
+
+    // 读 [off, off+len)；返回 true 表示 len 字节全读到。
+    bool read(uint64_t off, void* dst, size_t len) {
+        if (len == 0) return true;
+        if (off >= size_) return false;
+        if (!buffered_) {
+            const ssize_t got = io::pread(fd_, dst, len, off);
+            note(got);
+            return got >= 0 && static_cast<uint64_t>(got) == len;
+        }
+        if (buf_len_ != 0 && off >= buf_off_ &&
+            off + len <= buf_off_ + buf_len_) {
+            std::memcpy(dst, buf_.data() + (off - buf_off_), len);
+            return true;
+        }
+        // 装填一边块。want 至少覆盖本次请求（超大记录体时按需扩大），
+        // 且不越过文件末尾——越界读在模拟层下会伪造出影子之外的零字节。
+        const uint64_t remain = size_ - off;
+        const uint64_t want =
+            std::min<uint64_t>(std::max<uint64_t>(len, kReadChunkSize), remain);
+        buf_.resize(static_cast<size_t>(want));
+        const ssize_t got = io::pread(fd_, buf_.data(), want, off);
+        note(got);
+        if (got <= 0) {
+            buf_len_ = 0;
+            return false;
+        }
+        buf_off_ = off;
+        buf_len_ = static_cast<uint64_t>(got);
+        if (buf_len_ < len) return false;
+        std::memcpy(dst, buf_.data(), len);
+        return true;
+    }
+
+private:
+    void note(ssize_t got) {
+        preads_->fetch_add(1, std::memory_order_relaxed);
+        if (got > 0) {
+            bytes_->fetch_add(static_cast<uint64_t>(got),
+                              std::memory_order_relaxed);
+        }
+    }
+
+    int fd_;
+    uint64_t size_;
+    bool buffered_;
+    std::atomic<uint64_t>* preads_;
+    std::atomic<uint64_t>* bytes_;
+    std::vector<std::byte> buf_;
+    uint64_t buf_off_{0};
+    uint64_t buf_len_{0};
+};
+
 }  // namespace
 
 // 段扫描结果：合法末尾偏移 + 首/末 LSN + 稀疏索引
@@ -53,7 +143,12 @@ static ScanResult scan_segment(const std::string& path, uint64_t expect_seg);
 SegmentManager::SegmentManager(std::string dir, uint64_t segment_capacity)
     : dir_(std::move(dir)),
       segment_capacity_(segment_capacity != 0 ? segment_capacity
-                                              : kDefaultSegmentCapacity) {}
+                                              : kDefaultSegmentCapacity) {
+    // 顺序读缓冲默认开启；WAL_READ_UNBUFFERED=1 关闭，仅用于 A/B 取证。
+    // 在构造时定死（而不是每次读时查环境）是为了让一份 ReadStats 只有一种
+    // 口径——运行期翻转会让「pread/记录」比值混着两种模式，测不出来。
+    buffered_reads_ = !env_set("WAL_READ_UNBUFFERED");
+}
 
 SegmentManager::~SegmentManager() {
     if (fd_ >= 0) io::close(fd_);
@@ -703,6 +798,7 @@ Result<std::vector<WalRecord>> SegmentManager::read_range(Lsn start,
 Result<size_t> SegmentManager::read_range_stream(
     Lsn start, Lsn end, const RecordSink& sink) const {
     size_t count = 0;
+    range_calls_.fetch_add(1, std::memory_order_relaxed);
     if (start >= end) return Result<size_t>::Ok(count);
 
     // 1. 锁内取段目录快照 + 当前段索引起点，然后释放锁做 I/O
@@ -810,6 +906,7 @@ uint64_t off = kSegHdrSize;
         // 旧实现只把偏移夹到 [kSegHdrSize, valid_bytes)，仍可能落在记录中间，
         // 于是把「用错索引」报成「record magic mismatch」——看起来像数据损坏。
         WalRecordHeader probe{};
+        preads_.fetch_add(1, std::memory_order_relaxed);
         if (io::pread(rfd, &probe, sizeof(probe), off) !=
                 static_cast<ssize_t>(sizeof(probe)) ||
             probe.magic != kRecordMagic) {
@@ -828,9 +925,13 @@ uint64_t off = kSegHdrSize;
         // 必须报错——否则恢复逻辑会拿到残缺日志而毫无察觉。
         // 这条检查在清单路径下尤其关键：open() 不再扫描历史段，
         // 损坏只有在这里才可能被发现。
+        //
+        // 记录读走 RecordReader：顺序缓冲把「头 + 体两次 pread」压成
+        // 「每 32 KiB 一次」，判据（读不全 = torn tail / 损坏）一字未改。
+        RecordReader reader(rfd, fsize, buffered_reads_, &preads_, &bytes_read_);
         while (off + sizeof(WalRecordHeader) <= fsize) {
             WalRecordHeader rh{};
-            if (io::pread(rfd, &rh, sizeof(rh), off) != sizeof(rh)) {
+            if (!reader.read(off, &rh, sizeof(rh))) {
                 if (is_last) break;  // 尾部头不完整 → 合法 torn write
                 return Result<size_t>::Err(
                     io_err_str("record header truncated", path));
@@ -854,9 +955,8 @@ uint64_t off = kSegHdrSize;
             rec.header = rh;
             rec.body.resize(rh.length);
             if (rh.length > 0) {
-                if (io::pread(rfd, rec.body.data(), rh.length,
-                              off + sizeof(WalRecordHeader)) !=
-                    static_cast<ssize_t>(rh.length)) {
+                if (!reader.read(off + sizeof(WalRecordHeader),
+                                 rec.body.data(), rh.length)) {
                     if (is_last) break;
                     return Result<size_t>::Err(
                         io_err_str("record body truncated at offset " +
@@ -886,6 +986,7 @@ uint64_t off = kSegHdrSize;
         io::close(rfd);
         fd_guard.fd = -1;   // 正常路径显式关闭，避免重复 close
     }
+    records_delivered_.fetch_add(count, std::memory_order_relaxed);
     return Result<size_t>::Ok(count);
 }
 

@@ -160,15 +160,44 @@ private:
     mutable std::atomic<uint64_t> hist_index_hits_{0};
     mutable std::atomic<uint64_t> hist_index_misses_{0};
 
+    // I/O 计数（见 ReadStats）。mutable：read_range_stream 是 const 查询。
+    mutable std::atomic<uint64_t> preads_{0};
+    mutable std::atomic<uint64_t> bytes_read_{0};
+    mutable std::atomic<uint64_t> records_delivered_{0};
+    mutable std::atomic<uint64_t> range_calls_{0};
+    // 顺序读缓冲开关：构造时读 WAL_READ_UNBUFFERED，之后不变——
+    // 它是诊断开关，运行期翻转会让同一批统计混着两种口径。
+    bool buffered_reads_{true};
+
 public:
-    // 读取统计（供诊断与基准，见 docs 11.3）
+    // 读取统计（供诊断与基准，见 docs 11.3 / roadmap 2.3）
+    //
+    // hist_* 反映**读放大**（有没有用上稀疏索引）；
+    // preads / bytes_read / records / range_calls 反映**I/O 碎片化**——
+    // 恢复期的 Undo 是随机跳转的链遍历，如果不做批量化，每条记录都要
+    // 一次 open + 两次 pread（头 + 体），链越长系统调用越多。
     struct ReadStats {
         uint64_t hist_index_hits{0};    // 用索引跳过段首
         uint64_t hist_index_misses{0};  // 只能从段首扫（无索引 / 索引不可用）
+        // ---- I/O 计数 ------------------------------------------------
+        // 只统计 read_range_stream 的记录读路径，不含 open() 的段扫描与
+        // 边车索引读取：那几个是每段一次的常数开销，混进来反而看不出
+        // 「每条记录几次 I/O」这个关键比值。
+        uint64_t preads{0};        // 实际 pread 调用次数
+        uint64_t bytes_read{0};    // 累计读入字节（含顺序缓冲的过读）
+        uint64_t records{0};       // 交付给 sink 的记录数
+        uint64_t range_calls{0};   // read_range_stream 调用次数
+        // 顺序读缓冲是否启用（WAL_READ_UNBUFFERED=1 时关闭，仅供 A/B 取证）
+        bool buffered{false};
     };
     ReadStats read_stats() const {
         return ReadStats{hist_index_hits_.load(std::memory_order_relaxed),
-                         hist_index_misses_.load(std::memory_order_relaxed)};
+                         hist_index_misses_.load(std::memory_order_relaxed),
+                         preads_.load(std::memory_order_relaxed),
+                         bytes_read_.load(std::memory_order_relaxed),
+                         records_delivered_.load(std::memory_order_relaxed),
+                         range_calls_.load(std::memory_order_relaxed),
+                         buffered_reads_};
     }
 };
 

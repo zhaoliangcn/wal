@@ -50,6 +50,93 @@ std::string hex_head(const std::vector<std::byte>& v) {
     return s;
 }
 
+// Undo 链遍历的窗口预读（roadmap 2.3）。
+//
+// 旧实现每走一步就 `wal.scan(cur, cur+1)`：一次 open + 两次 pread + 一次
+// close。链是**反向随机跳转**（cur = prev_lsn），所以 I/O 天然碎；一个改了
+// 一万行的事务回滚就要几万次系统调用。
+//
+// 这里改成按**窗口**读：一次 read_range_stream 覆盖 [cur-W+1, cur] 的全部
+// 记录，在内存里按 LSN 查表；链 LSN 严格递减，所以窗口只需向后开。窗口内会
+// 含别的事务的记录（同一 LSN 区间内交错）——这是有意的代价，用一点内存换掉
+// 每步一次的随机 I/O。内存上界是一个窗口的字节数，**与链长无关**，不像
+// 「整段物化」那样把日志长度变成内存峰值。
+//
+// 正确性不受影响：窗口只是取数的粒度，链的判定（CLR 跳过、BEGIN 无动作、
+// 缺失即报错）逐条照旧。
+constexpr size_t kUndoWindow = 256;
+
+class ChainReader {
+public:
+    ChainReader(const WalEngine& wal, uint64_t txn_id)
+        : wal_(wal), txn_id_(txn_id) {}
+
+    // 返回 lsn 处的记录。指针在下一次 at() 之前有效（窗口重填会清表）。
+    // 记录不存在（日志被截断 / 链断裂）返回错误——绝不返回 nullptr 让
+    // 调用方「跳过」，那会把回滚不完整伪装成成功。
+    Result<const WalRecord*> at(Lsn lsn) {
+        if (lsn >= lo_ && lsn < hi_) {
+            const auto it = win_.find(lsn);
+            if (it != win_.end()) return Result<const WalRecord*>::Ok(&it->second);
+            return Result<const WalRecord*>::Err(missing(lsn));
+        }
+        const Status st = fill(lsn);
+        if (!st.ok()) return Result<const WalRecord*>::Err(st.error());
+        const auto it = win_.find(lsn);
+        if (it == win_.end()) return Result<const WalRecord*>::Err(missing(lsn));
+        return Result<const WalRecord*>::Ok(&it->second);
+    }
+
+private:
+    std::string missing(Lsn lsn) const {
+        return "undo: record missing at lsn " + std::to_string(lsn) +
+               " (txn " + std::to_string(txn_id_) + ")";
+    }
+
+    Status fill(Lsn lsn) {
+        // LSN 0 是 kNullLsn（「无记录」），记录从 1 开始。
+        const Lsn hi = lsn + 1;
+        const Lsn lo =
+            (hi > static_cast<Lsn>(kUndoWindow)) ? (hi - kUndoWindow) : 1;
+        win_.clear();
+        lo_ = lo;
+        hi_ = hi;
+        const Result<size_t> n = wal_.scan_stream(
+            lo, hi, [this](const WalRecord& r) {
+                win_.emplace(r.header.lsn, r);
+                return Status::Ok();
+            });
+        if (!n.ok()) return Status::Err(n.error());
+        return Status::Ok();
+    }
+
+    const WalEngine& wal_;
+    uint64_t txn_id_;
+    std::unordered_map<Lsn, WalRecord> win_;
+    // 当前窗口覆盖的 LSN 半开区间 [lo_, hi_)。初始为空区间。
+    Lsn lo_{1};
+    Lsn hi_{1};
+};
+
+// 刷脏的触发条件：**本次调用自己改脏**的页达到池容量。
+//
+// 旧实现按「处理了多少条记录」计数（阈值 = capacity），于是同一个页上改
+// 1000 次会刷 60 多次盘——doublewrite 之后每次刷盘是 3 次 fsync（roadmap
+// 1.3 的代价，2.3 要还回去的就是这部分）。真正会导致 `buffer pool
+// exhausted` 的条件只有一个：脏页占满了全部帧（evict_one_locked 只能驱逐
+// 干净页，见 buffer_pool.cpp）。按脏页数触发既保住安全边界，也不再为
+// 「同一页的重复修改」付无谓的 fsync。
+//
+// `applied_since_flush` 不能省。池里的脏页不一定是我们弄脏的：recLSN 路径
+// 与测试会把页预先标脏，而这些页的 page_lsn 可以高于 WAL 末尾（人工构造的
+// 场景）。此时 flush_dirty 会为一个永不出现的位置等 durable——旧实现的
+// `since_flush == 0` 提前返回恰好绕开了它，2.3 去掉计数器时不能连这条语义
+// 一起丢。只刷自己改脏的页，语义也更准确：本次调用不负责别人的脏页。
+bool need_flush(const BufferPool& pool, size_t applied_since_flush) {
+    return applied_since_flush != 0 &&
+           pool.dirty_count() >= pool.capacity();
+}
+
 }  // namespace
 
 UndoVerify undo_verify_policy() noexcept {
@@ -138,27 +225,30 @@ Result<RedoResult> redo(WalEngine& wal, BufferPool& pool, Lsn start_lsn,
     // **工作集可能大于池容量。** 旧实现在整段 redo 期间从不刷页；一旦脏页
     // 数达到 capacity，acquire_locked 会因为「所有帧都被 pin 或脏」而返回
     // buffer pool exhausted，恢复直接失败（已运行证实 T3：capacity=4、
-    // 10 个不同页的 UPDATE）。这里按容量分批刷脏：flush_dirty 之后页变干净，
-    // 后续 acquire 可以驱逐它们。
+    // 10 个不同页的 UPDATE）。这里按脏页数分批刷（见 need_flush）：flush_dirty
+    // 之后页变干净，后续 acquire 可以驱逐它们。
     //
     // 恢复期中途刷页是正确的：这些记录本来就是从磁盘 scan 出来的，
     // flush_dirty 仍会保证 WAL-before-page；崩溃只会让 redo 从头再重放
     //（重放幂等），不会出现「页比日志新」。
-    const size_t flush_every = std::max<size_t>(1, pool.capacity());
-    size_t since_flush = 0;
+    // 本函数自己改脏的页数（上次刷脏之后）。见 need_flush 的说明：池里的
+    // 脏页未必是我们弄脏的，收尾刷盘只负责自己那一份。
+    size_t applied_since_flush = 0;
     auto flush_batch = [&](std::string* err) -> bool {
-        if (since_flush == 0) return true;
+        // 没改脏就没有要落的页：这一次调用不负责清理别人留下的脏页
+        // （它们可以带高于 WAL 末尾的 page_lsn，见 need_flush 的说明）。
+        if (applied_since_flush == 0) return true;
         const Result<FlushResult> fr = pool.flush_dirty(wal);
         if (!fr.ok()) {
             *err = fr.error();
             return false;
         }
-        since_flush = 0;
+        applied_since_flush = 0;
         return true;
     };
 
     // 流式重放：恢复面对的可能是整份日志，全量物化是 O(日志长度) 的内存
-    // 峰值。逐条交给本 lambda，分批刷脏由计数器控制。
+    // 峰值。逐条交给本 lambda，分批刷脏由脏页数控制（need_flush）。
     const Result<size_t> n = wal.scan_stream(
         start_lsn, end_lsn,
         [&](const WalRecord& rec) -> Status {
@@ -194,21 +284,25 @@ Result<RedoResult> redo(WalEngine& wal, BufferPool& pool, Lsn start_lsn,
             }
 
             // CLR 重放 before-image：它记录的是已完成的回滚动作
-            const Status st =
-                apply_change(pool, c.value(), rec.header.lsn, is_clr);
-            if (!st.ok()) return st;
-            ++res.applied;
-            if (is_clr) ++res.clr_applied;
-
-            if (++since_flush >= flush_every) {
+            //
+            // 先判刷脏再应用：apply_change 自己要向池申请帧，等它返回再刷
+            // 就晚了（此刻已 exhausted）。脏页达到容量时才刷，见 need_flush。
+            if (need_flush(pool, applied_since_flush)) {
                 std::string err;
                 if (!flush_batch(&err)) return Status::Err(err);
             }
+            const Status st =
+                apply_change(pool, c.value(), rec.header.lsn, is_clr);
+            if (!st.ok()) return st;
+            ++applied_since_flush;
+            ++res.applied;
+            if (is_clr) ++res.clr_applied;
             return Status::Ok();
         });
     if (!n.ok()) return Result<RedoResult>::Err(n.error());
 
-    // 收尾刷盘：恢复结束时页必须已落盘
+    // 收尾刷盘：这次 redo 改过的页必须已落盘（没改过就无事可做——
+    // flush_batch 自己会跳过，见上面的 applied_since_flush 说明）。
     std::string err;
     if (!flush_batch(&err)) return Result<RedoResult>::Err(err);
     return Result<RedoResult>::Ok(std::move(res));
@@ -223,24 +317,23 @@ Result<size_t> undo_transaction(WalEngine& wal, BufferPool& pool,
     size_t undone = 0;
     size_t clrs = 0;
     // Undo 的工作集同样可能超过池容量（一个事务改过的页数 > 帧数）。
-    // 与 redo 一样按容量分批刷脏，否则 acquire_locked 会在回滚中途报
-    // buffer pool exhausted，运行时 abort 失败、恢复期 Undo 失败。
-    const size_t flush_every = std::max<size_t>(1, pool.capacity());
-    size_t since_flush = 0;
+    // 与 redo 一样按**脏页数**分批刷（need_flush），而不是按处理条数——
+    // 否则同一个页上回滚 1000 条就要刷 60 多次，每次 3 个 fsync。
     // 该事务最后一条「已写入」的记录。ABORT 的 prev_lsn 要指向它，
     // 而不是回滚前的 last_lsn——因为回滚期间已经追加了若干 CLR。
     Lsn tail = last_lsn;
 
+    // 本函数自己改脏的页数（上次刷脏之后）。见 need_flush。
+    size_t applied_since_flush = 0;
+
+    // 链遍历走窗口预读（roadmap 2.3）：旧实现每步一次 scan(cur, cur+1)，
+    // 一次 open + 两次 pread + 一次 close，回滚一个大事务就是几万次系统调用。
+    ChainReader reader(wal, txn_id);
+
     while (cur != kNullLsn) {
-        const Result<std::vector<WalRecord>> one = wal.scan(cur, cur + 1);
-        if (!one.ok()) return Result<size_t>::Err(one.error());
-        if (one.value().empty()) {
-            // 链上的记录不在日志里：无法继续回滚。必须报错，不能跳过
-            return Result<size_t>::Err("undo: record missing at lsn " +
-                                       std::to_string(cur) + " (txn " +
-                                       std::to_string(txn_id) + ")");
-        }
-        const WalRecord& rec = one.value()[0];
+        const Result<const WalRecord*> found = reader.at(cur);
+        if (!found.ok()) return Result<size_t>::Err(found.error());
+        const WalRecord& rec = *found.value();
         const auto type = static_cast<RecordType>(rec.header.type);
 
         if (type == RecordType::CLR) {
@@ -281,18 +374,18 @@ Result<size_t> undo_transaction(WalEngine& wal, BufferPool& pool,
         //
         // CLR 先于页写：page_lsn = CLR 的 LSN，flush_dirty 会把 WAL 刷到
         // CLR 的位置才写页——CLR 的持久化由 WAL-before-page 自动保证。
+        if (need_flush(pool, applied_since_flush)) {
+            const Result<FlushResult> fr = pool.flush_dirty(wal);
+            if (!fr.ok()) return Result<size_t>::Err(fr.error());
+            applied_since_flush = 0;
+        }
         const Result<Lsn> clr =
             undo_change(pool, wal, txn_id, undo_next, c.value(), rec.body);
         if (!clr.ok()) return Result<size_t>::Err(clr.error());
+        ++applied_since_flush;
         ++clrs;
         tail = clr.value();
         ++undone;
-
-        if (++since_flush >= flush_every) {
-            const Result<FlushResult> fr = pool.flush_dirty(wal);
-            if (!fr.ok()) return Result<size_t>::Err(fr.error());
-            since_flush = 0;
-        }
 
         cur = undo_next;
     }
@@ -323,15 +416,11 @@ Result<std::vector<UndoItem>> collect_undo_chain(WalEngine& wal,
                                                  Lsn last_lsn) {
     std::vector<UndoItem> items;
     Lsn cur = last_lsn;
+    ChainReader reader(wal, txn_id);
     while (cur != kNullLsn) {
-        const Result<std::vector<WalRecord>> one = wal.scan(cur, cur + 1);
-        if (!one.ok()) return Result<std::vector<UndoItem>>::Err(one.error());
-        if (one.value().empty()) {
-            return Result<std::vector<UndoItem>>::Err(
-                "undo: record missing at lsn " + std::to_string(cur) +
-                " (txn " + std::to_string(txn_id) + ")");
-        }
-        const WalRecord& rec = one.value()[0];
+        const Result<const WalRecord*> found = reader.at(cur);
+        if (!found.ok()) return Result<std::vector<UndoItem>>::Err(found.error());
+        const WalRecord& rec = *found.value();
         const auto type = static_cast<RecordType>(rec.header.type);
         if (type == RecordType::CLR) {
             cur = rec.header.prev_lsn;   // undo_next_lsn
@@ -392,12 +481,11 @@ Result<UndoResult> undo(WalEngine& wal, BufferPool& pool,
     std::sort(queue.begin(), queue.end(),
               [](const UndoItem& a, const UndoItem& b) { return a.lsn > b.lsn; });
 
-    // Undo 的工作集同样可能超过池容量。与 redo 一样按容量分批刷脏。
-    const size_t flush_every = std::max<size_t>(1, pool.capacity());
-    size_t since_flush = 0;
-
     // 每个事务「最后一条 CLR」的 LSN（ABORT 的 prev_lsn 依据，见下）。
     std::unordered_map<uint64_t, Lsn> tail_by_txn;
+
+    // 本函数自己改脏的页数（上次刷脏之后）。见 need_flush。
+    size_t applied_since_flush = 0;
 
     // 全局降序逐条：每条都走 undo_change（校验 → 写 CLR → 应用 before-image；
     // WAL-before-page 由「page_lsn = CLR 的 LSN 」+ flush_dirty 保证）。
@@ -409,9 +497,16 @@ Result<UndoResult> undo(WalEngine& wal, BufferPool& pool,
 
         // 与运行时 abort 共用 undo_change：校验 → 写 CLR → 应用页。
         // 两步回滚路径共用同一次校验，检测能力才不会随调用路径而异。
+        // 刷脏按脏页数触发（need_flush），与运行时 abort 同一口径。
+        if (need_flush(pool, applied_since_flush)) {
+            const Result<FlushResult> fr = pool.flush_dirty(wal);
+            if (!fr.ok()) return Result<UndoResult>::Err(fr.error());
+            applied_since_flush = 0;
+        }
         const Result<Lsn> clr = undo_change(pool, wal, item.txn_id,
                                            item.prev_lsn, c.value(), item.body);
         if (!clr.ok()) return Result<UndoResult>::Err(clr.error());
+        ++applied_since_flush;
         ++res.clrs_written;
         ++res.records_undone;
 
@@ -419,12 +514,6 @@ Result<UndoResult> undo(WalEngine& wal, BufferPool& pool,
         // 全局交错下它不一定是刚写的这条，取 max 才是对的。
         Lsn& tail = tail_by_txn[item.txn_id];
         if (tail == kNullLsn || clr.value() > tail) tail = clr.value();
-
-        if (++since_flush >= flush_every) {
-            const Result<FlushResult> fr = pool.flush_dirty(wal);
-            if (!fr.ok()) return Result<UndoResult>::Err(fr.error());
-            since_flush = 0;
-        }
     }
 
     // ABORT 的 prev_lsn 必须指向该事务**自己的**最后一条日志（最后一条
