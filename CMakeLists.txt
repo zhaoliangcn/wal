@@ -12,6 +12,17 @@ if(NOT MSVC)
 else()
     # 源文件为 UTF-8（含中文注释），强制 MSVC 按 UTF-8 解析
     add_compile_options(/utf-8 /W4)
+    # clang-cl 也走 MSVC 分支，但它与 cl 的差别在 intrinsics：cl 允许在
+    # 任何 arch 下内联 `_mm_crc32_u64`，clang-cl 要求显式开启 SSE4.2，
+    # 否则 crc32c.h 直接编译失败（"requires target feature 'crc32'"）。
+    # 从零配置一个 clang-cl 构建就会踩到，故按编译器 ID 补上。
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options(-msse4.2)
+        # 测试里的 CHECK_MSG 宏把 std::string 直接传给 fprintf 的 `...`——
+        # 这是既有的变参误用（cl 容忍，clang 默认报错）。本仓库的 clang-cl
+        # 构建一直依赖这条抑制；根治需要改十几个文件的宏，单独立项处理。
+        add_compile_options(-Wno-non-pod-varargs)
+    endif()
 endif()
 
 # 可选 sanitizer
@@ -143,6 +154,7 @@ add_executable(wal_shipper_test tests/shipper_test.cpp)
 target_link_libraries(wal_shipper_test PRIVATE wal)
 add_test(NAME shipper COMMAND wal_shipper_test ship_data)
 
+
 # 恢复路径确定性模糊测试。可用环境变量 WAL_FUZZ_SEED 重放失败用例
 add_executable(wal_fuzz_test tests/fuzz_test.cpp)
 target_link_libraries(wal_fuzz_test PRIVATE wal)
@@ -183,6 +195,7 @@ add_test(NAME bgthread COMMAND wal_bgthread_test)
 add_test(NAME cvprobe  COMMAND wal_cvworker_probe 200)
 add_test(NAME retention COMMAND wal_retention_test)
 add_test(NAME fuzz     COMMAND wal_fuzz_test 20240617 120 24)
+
 # 模糊测试也覆盖 Analysis：随机日志扫描后不得臆造事务状态
 # ---------------------------------------------------------------------------
 # ASan 运行时 DLL 随测试目标一起输出。

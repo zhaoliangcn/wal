@@ -24,7 +24,8 @@
 #include <cstddef>
 #include <cstring>
 
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
+// clang-cl 也定义 _MSC_VER，并且 <intrin.h> 里同样有 __cpuid。
 #include <intrin.h>
 #endif
 
@@ -88,19 +89,24 @@ inline uint32_t crc32c_sw(uint32_t crc, const uint8_t* p, size_t len) {
 
 inline bool has_sse42() {
 #ifdef WAL_CRC32C_X86
-#if defined(__GNUC__) || defined(__clang__)
-    static const bool ok = __builtin_cpu_supports("sse4.2");
-    return ok;
-#elif defined(_MSC_VER)
+#if defined(_MSC_VER)
     // 不能无条件返回 true：在屏蔽 SSE4.2 的虚拟机 / 老 CPU 上，
     // 执行 _mm_crc32_u64 会触发非法指令。做一次 CPUID 运行时检测。
     // 注意这**不改变**任何已写入磁盘的 CRC 值：SSE4.2 指令与软件表的
     // 输出逐位一致，只是速度不同。
+    //
+    // 这条必须排在 __clang__ 之前：clang-cl 同时定义 _MSC_VER 与 __clang__，
+    // 但它的 `__builtin_cpu_supports` 会引用 `__cpu_model`——那个符号来自
+    // compiler-rt/GCC 的 builtins，clang-cl 链接时没有，表现为
+    // `lld-link: undefined symbol: __cpu_model`。用 CPUID 对两者都成立。
     static const bool ok = [] {
         int info[4] = {0, 0, 0, 0};
         __cpuid(info, 1);
         return (info[2] & (1 << 20)) != 0;   // ECX bit 20 = SSE4.2
     }();
+    return ok;
+#elif defined(__GNUC__) || defined(__clang__)
+    static const bool ok = __builtin_cpu_supports("sse4.2");
     return ok;
 #else
     return true;
