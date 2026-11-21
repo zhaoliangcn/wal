@@ -6,6 +6,19 @@
 
 ## 〇、变更记录
 
+### 2026-11-21 页文件格式 v3：doublewrite（roadmap 1.3）
+
+- **页文件布局升为 v3（不兼容变更）**：新增 4 KB 头部（声明几何 + CRC）、
+  64 个 doublewrite staging 槽、页槽基址改为 `kPageDataBase`。v2 页文件
+  **显式拒绝**（无头部，无法与全零新文件区分），无迁移工具（§7.8.1、§12.6）。
+- **页级撕裂从「检测后拒绝」变为「自动修复」**：脏页先写 staging 并 fsync，
+  再写原位；打开页文件时扫描 staging，把完整镜像盖回原位（§12.6）。torn 注入
+  的判据随之收紧——页撕裂不再豁免（473 点、显式损坏 0、修复 633 页）。
+- **`FilePageStore::write` 变为登记**，实际写盘在 `sync()` 里按批完成
+  （每批 3 次 fsync，写入放大实测 2.0049×）。
+- **`VerifyPolicy::allow_page_corruption`**：把「页撕裂」与「段/清单/记录
+  撕裂」的豁免分开，前者在 1.3 之后必须为 false。
+
 ### 2026-11-12 第二轮正确性修复（对照 review-round2.md）
 
 - **磁盘格式版本升为 2（不兼容变更）**：记录/段 CRC 统一为标准 CRC-32C
@@ -1302,14 +1315,31 @@ struct Page {
 `write(id, PageImage&)`，PageImage = 页数据 + page_lsn），提供
 `FilePageStore` 与测试用的内存实现。
 
-#### 7.8.1 页文件槽位与页级撕裂检测 `[已实现]`
+#### 7.8.1 页文件布局（v3）、页级撕裂检测与 doublewrite `[已实现]`
 
-第 id 页占 `kPageSlotSize = kPageSize + 16` 字节，偏移 `id * kPageSlotSize`。
-尾块 `PageTrailer`（16 字节）：magic("PGTR") + 标准 CRC-32C（覆盖页数据）。
+页文件自带头部（`PageFileHeader`，占满 4 KB 块，自带 CRC-32C）声明几何：
+`page_size` / `slot_size` / `dwb_slots` / `dwb_slot_size` / `dwb_base` /
+`data_base`。打开时逐项与本构建的常量比对，不一致即显式拒绝——按错误的
+几何去读页比读不出来更糟。
+
+```
+[0, 4096)                PageFileHeader（magic "PGFL"、version=3、crc32c）
+[4096, 268288)           64 个 doublewrite staging 槽（每个 4096 + 32）
+kPageDataBase + id*4112  第 id 页的槽位（id 从 1 起；0 号不用）
+```
+
+页槽 = 4096 字节页数据 + 16 字节 `PageTrailer`（magic "PGTR" + 标准
+CRC-32C，覆盖页数据）。槽位数 64 就是单批写页的上限（§12.6）。
 
 - **撕裂页 / 位翻转显式报错**：槽位完整但校验不过 → `read` 返回错误并指明
   页号。绝不静默补零——补零等于把半新半旧的页当空白页，已提交数据从此
   不可见。
+- **撕裂可修复**（§12.6）：原位页损坏时，`read` 会先在 doublewrite staging
+  里找该页的完整镜像（`magic="DWBS"` + 页 CRC 双重校验）并原地修复。真正
+  兜底修复发生在**打开页文件时**——撕裂只由断电产生，而断电必然终结进程。
+- **v2（无头部）页文件一律拒绝**：v2 文件没有头部，无法与「全零的新文件」
+  区分；静默按 v3 布局解读会把每一页都读错位置。迁移工具见 roadmap 3.3，
+  当前没有任何兼容读路径。
 - **文件尾部短读**（槽位从未完整写过）仍是新页语义：零页。
 - **page_lsn 刻意不持久化**：truncate 会把 LSN 空间回绕（分配器重置到
   `file_end+1`），盘上的旧 page_lsn 与新纪元的 LSN 无法区分——redo 的
@@ -2218,7 +2248,7 @@ ctest --test-dir build -C Release --output-on-failure
 | `wal_recovery_test` | 16 个用例，逐个计时输出 |
 | `wal_fault_test` | 8 个崩溃点注入（写路径 5 + 段滚动 3） |
 | `wal_analysis_test` | ARIES Analysis 的 8 个用例（含种子与已结束事务） |
-| `wal_buffer_pool_test` | 页缓存的 8 个用例（WAL-before-page / recLSN / sync / 驱逐） |
+| `wal_buffer_pool_test` | 页缓存 11 个用例（WAL-before-page / recLSN / sync / 驱逐 / 撕裂检测 / doublewrite 定点修复） |
 | `wal_redo_test` | ARIES Redo/Undo 的 11 个用例（CLR 语义 / 幂等 / DPT 接入） |
 | `wal_txn_test` | 事务层的 12 个用例（顺序保证 / commit 持久化 / abort 回滚 / 事务表） |
 | `wal_ckpt_test` | 检查点的 17 个用例（顺序 / 跨重启恢复 / 损坏处理 / ATT / 异步 / 并发） |
@@ -2229,9 +2259,9 @@ ctest --test-dir build -C Release --output-on-failure
 | `wal_bgthread_test` | 写线程组提交 / 后台刷盘 vs 更新 / 条件变量 worker |
 | `wal_cvworker_probe` | 条件变量触发因素的独立四形状二分（不依赖 WAL，便于跨工具链复现） |
 | `wal_fuzz_test` | 字节级模糊测试（固定种子 + 轮数，CI 里跑；见 roadmap 4.2 的已知开放项） |
-| `wal_powercut_test` | 断电注入：未 fsync 的写整条消失（§12.1，208 点） |
-| `wal_torn_test` | 断电注入：在途写被截断在任意字节（§12.4，389 点） |
-| `wal_meta_test` | 断电注入：rename / unlink / create 未持久（§12.5，284 点） |
+| `wal_powercut_test` | 断电注入：未 fsync 的写整条消失（§12.1，294 点） |
+| `wal_torn_test` | 断电注入：在途写被截断在任意字节（§12.4，473 点，页撕裂必须被 staging 修复） |
+| `wal_meta_test` | 断电注入：rename / unlink / create 未持久（§12.5，369 点） |
 
 `tests/checkpoint_test.cpp` 中与 ATT 相关的四个用例：
 
@@ -2784,9 +2814,9 @@ data/wal/
   证明不了目录项持久性（Windows 无 dir fsync 等价原语，见 wal_io.h 的
   平台语义说明）。目录项丢失由 §12.5 的独立模式注入；
 - 默认模型**无 torn write**：一次写要么全在影子、要么不落盘；页级撕裂由
-  PageTrailer CRC 防御（损坏显式报错），段尾撕裂由段管理器 torn-tail 逻辑
-  防御。撕裂本身由 §12.4 的独立模式注入，两者互补——本节的结论只对
-  「整条写丢失」成立；
+  PageTrailer CRC 检测 + doublewrite staging 修复（§12.6），段尾撕裂由段
+  管理器 torn-tail 逻辑防御。撕裂本身由 §12.4 的独立模式注入，两者互补
+  ——本节的结论只对「整条写丢失」成立；
 - 组提交批处理时序非确定，**断电点总数与各类占比每次运行都不同**
   （同一份二进制复跑：powercut 207/208、torn 388/389 且显式损坏 34→45、
   meta 284）。下文各节的数字都是「那一次运行」的实测值，不是常量；
@@ -2811,21 +2841,31 @@ data/wal/
 完全可复现；`fixed_prefix` 可钉死长度做边界扫描（落在记录头 48 字节、页
 尾块 4096 的接缝上最容易骗过校验）。
 
-**判据**：允许显式失败（页 / 段 / 清单校验失败后引擎报错拒绝恢复），
-**绝不允静默损坏**（恢复成功却读出半新半旧的值、已提交数据变回旧值、
+**判据**：允许显式失败（段 / 清单校验失败后引擎报错拒绝恢复），
+**绝不允许静默损坏**（恢复成功却读出半新半旧的值、已提交数据变回旧值、
 未提交标记 AAAA 留在盘上）。撕裂注入要抓的正是后者——显式失败已被
 powercut 覆盖，静默损坏没有。
 
-**结果**（2026-11-21）：**389 个断电点通过**，`recover ok 304`、
-`no-ckpt 51`、显式损坏 34（**全部来自页撕裂，WAL 记录 0**）。即：
-torn-tail 截断在每一条被撕裂的记录上都正确工作，截断点之前的提交全部
-保留；34 次拒绝恢复都是页槽位 CRC 坏掉后的显式报错。
+**页级撕裂自 1.3 起不再豁免**（`VerifyPolicy::allow_page_corruption=false`）：
+doublewrite 之后页撕裂必须被自动修复，再报 `page N is corrupt` 就是缺陷。
+段头 / 清单 / 记录中部的撕裂仍然豁免——引擎拒绝启动是正确的显式失败，
+与「页文件是唯一副本」不是同一件事。
 
-**页撕裂为什么不能恢复**：redo 是物理部分覆盖（offset + bytes），必须先
+**结果**（2026-11-21，doublewrite 落地后）：**473 个断电点通过**，
+`recover ok 401`、`no-ckpt 71`、显式损坏 **0（页 0 / 其它 0）**、页不可读 0、
+核验 3208 页、**staging 修复 633 页**；换 seed（20261121）复跑 471 点，
+显式损坏 0、修复 638 页。修复计数 > 0 是「机制真的被走到了」的证据——
+只看「零损坏」分不清「修好了」与「根本没测到」。
+
+**同一份二进制、`WAL_NO_DOUBLEWRITE=1` 的 A/B**：389 个断电点里
+**28 个以页撕裂拒绝恢复**（`page N is corrupt: ... no valid doublewrite
+image`），测试失败。这正是 1.1 时的形态（当时 34 次），差别只在注入点数量
+随事件序列变化。
+
+**页撕裂为什么曾不能恢复**：redo 是物理部分覆盖（offset + bytes），必须先
 读旧页再改。页槽位 CRC 坏掉后 `fetch_page` 报
-`page N is corrupt: trailer checksum mismatch`，重做无法进行。这是当前
-架构的已知限制，闭合力案是页级冗余（doublewrite，roadmap 1.3）——torn
-注入把它的优先级顶上来了。
+`page N is corrupt: trailer checksum mismatch`，重做无法进行。1.3 用
+doublewrite 把这条路径闭合（§12.6）。
 
 **顺带修掉的真缺陷**：`SegmentManager::append` 曾用 `::lseek + ::write`
 写 WAL 记录，**绕过了 `wal::io`**。模拟层因此看不到任何记录写（`.wal`
@@ -2893,3 +2933,82 @@ fsync_dir），每个检查点之后 `discard_before(durable_lsn)`——回收�
 **模型边界**：mkdir 不在模型内（只覆盖文件级目录项 create / rename /
 unlink）；目录项丢失与数据撕裂是两个独立维度，**没有组合注入**（torn +
 meta 的叠加是后续项）。
+
+### 12.6 doublewrite：页级撕裂的根治 `[已实现]`
+
+`include/wal/buffer_pool.h` + `src/buffer_pool.cpp`（`FilePageStore`），
+roadmap 1.3。解决的正是 §12.4 末尾那条「页文件是唯一副本」的限制。
+
+**为什么必须有它**：页文件是页面内容的唯一副本。4 KB 原位写被断电截断后，
+`PageTrailer` CRC 只能**检测**（报错），不能恢复——而 redo 是物理部分覆盖，
+必须先读旧页。结果是「一次断电让库打不开」：1.1 的 torn 注入里 34 个断电点
+全是这条路径，1.2 又证明目录项丢失时引擎还能自愈（清单失效 → 全量扫描），
+两者一对比，能让数据库**因断电而拒绝启动**的只剩页撕裂。
+
+**协议**（每批脏页，批上限 `kDwbSlots = 64`）：
+
+```
+1. staging 写（页数据 + 32 字节槽尾块：magic "DWBS" / 页 CRC / page_id）
+2. fsync                    ← 落盘点 A：此刻 staging 是完整的
+3. 原位写（页数据 + PageTrailer）
+4. fsync                    ← 落盘点 B：时刻 T 之后原位页可信
+5. 作废本批 staging（把每个槽尾块的 magic 写 0，4 字节）+ fsync
+```
+
+**三条不变量**（任一条被破坏都是静默丢数据，评审时逐条核对）：
+
+1. **staging 的 fsync 严格早于原位写**——否则撕裂发生时 staging 也不完整，
+   等于没做。`sync()` 是唯一写盘入口，顺序写死在这一个函数里。
+2. **staging 里的镜像永不旧于原位已持久内容**——每次写页都先过 staging，
+   且 staging 落盘在原位写之前。所以「用 staging 覆盖原位」只会前滚到本批
+   要写的版本，不可能把页回退。作废只在本批原位 fsync 之后（第 5 步），
+   因此任何**仍然有效**的槽都属于一次未完成的批次。
+3. **作废阶段崩溃无害**——此时原位页已持久，留下的镜像与它内容相同，
+   再修一次是幂等的。
+
+**修复时机：打开页文件时，而不是读路径上。** 撕裂只可能由断电产生，而断电
+必然终结进程——「撕裂页」只存在于上一个进程留下的文件里。构造器扫一遍
+staging（先读 32 字节槽尾块，校验通过才读 4 KB 数据），把有效镜像写回原位、
+计数，然后全部作废并 fsync。这比「每次 read 都可能触发修复」确定性高得多，
+也避免把「这份备份还算不算数」变成跨批次的时序问题。`read` 里仍保留一次
+兜底扫描（`repair_from_dwb_locked`），覆盖真实磁盘上 pwrite 中途 I/O 失败
+这种「没断电也撕裂」的形态。
+
+**结果**（2026-11-21，Release，故障注入 ON）：
+
+| 项 | 数值 |
+|---|---|
+| torn 全量（seed 8280593） | **473 点通过**，显式损坏 **0**，页不可读 **0**，核验 3208 页 |
+| staging 修复 | **633 页**（另有「staged 但原位未写」的前滚形态） |
+| torn 全量（seed 20261121） | **471 点通过**，显式损坏 0，修复 638 页 |
+| A/B：`WAL_NO_DOUBLEWRITE=1` | 389 点里 **28 点页撕裂拒绝恢复**，测试失败 |
+| powercut 全量 | 294 点通过，显式损坏 0，修复 379 页 |
+| meta 全量 | 369 点通过，显式损坏 0，修复 362 页（目录项丢失 + doublewrite 同时生效） |
+| buffer_pool_test | 新增 `doublewrite_repair`：手工摆出「staging 已落盘 + 原位撕裂」现场，断言打开时修好、且抹掉整个 staging 后原位页仍自足 |
+
+**写入放大（实测，按字节）**：一次完整工作负载里页文件共写
+`32×4128`（staging）+ `32×4112`（原位）+ `32×4`（作废）+ 4096（头部）
+= 263,808 字节，其中原位数据 131,584 字节 → **2.0049×**。即页数据严格 2×
+（尾块写了两次），作废 4 字节/页占 0.1%。roadmap 的验收线是 ≤ 2×，
+按页负载算正好 2.0×，按槽位字节算超出 0.005×。
+
+**代价**：每批 3 次 fsync（原来 1 次），页写字节 2×。`bench throughput`
+里受影响的是 `cold` 组（页真的要刷盘）：`cold 16` 3 轮中位数
+322/300 → 241/243 txn/s（约 −20%）；`hot` 组几乎不刷页，两版差异落在
+测量噪声内（本机 spread 最高 ±123%，单轮数字不可比，roadmap 2.1 的
+「极差/中位数」口径在这里必须一起读）。
+
+**边界**：
+
+- **槽数 = 单批上限**：一批超过 64 页就分批（每批各自 3 次 fsync）。整批
+  staging 必须全部落盘才能开始原位写，所以不能像日志那样流水。
+- **单实例假设**：同一进程只应有一个 `FilePageStore` 指向同一个文件
+  （引擎本来就是单写者）。两个实例各自维护 pending/作废进度，会互相
+  覆盖 staging。
+- **`write()` 变成登记**：真正的写盘在 `sync()`。语义仍是「sync 成功 =
+  已持久化」，但「write 之后析构」不再把数据留在 OS 页缓存里——那本来也
+  不是持久化承诺。
+- **格式 v3 不兼容 v2**，且没有迁移工具（见 §7.8.1）。
+- **与 1.2 的关系**：doublewrite 不改变目录项语义；两者叠加时（meta 用例
+  就是这样跑的）各自守一条防线，不会互相掩盖——meta 的 369 点全绿是在
+  doublewrite 开启下取得的。
