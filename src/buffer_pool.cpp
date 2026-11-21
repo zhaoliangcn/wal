@@ -31,6 +31,41 @@ std::string parent_dir(const std::string& path) {
     return pos == std::string::npos ? std::string(".") : path.substr(0, pos);
 }
 
+uint32_t crc_of(const void* p, size_t n) {
+    return crc32c_extend(0xFFFFFFFFu, p, n) ^ 0xFFFFFFFFu;
+}
+
+bool all_zero(const std::byte* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (p[i] != std::byte{0}) return false;
+    }
+    return true;
+}
+
+// 环境开关（诊断用）。Windows 上 std::getenv 会触发 MSVC 的弃用告警，
+// 与 wal_io.h 的 read_trace_env 用同一套写法。
+bool env_set(const char* name) {
+#if defined(_WIN32)
+    char buf[8];
+    size_t sz = 0;
+    return getenv_s(&sz, buf, sizeof(buf), name) == 0 && sz > 0;
+#else
+    return std::getenv(name) != nullptr;
+#endif
+}
+
+// 一块完整的页槽：页数据 + 尾块。
+std::vector<std::byte> make_page_slot(const std::byte* data) {
+    PageTrailer tr;
+    tr.magic = kPageTrailerMagic;
+    tr.crc32c = page_trailer_crc(data);
+    tr.reserved = 0;
+    std::vector<std::byte> slot(kPageSlotSize);
+    std::memcpy(slot.data(), data, kPageSize);
+    std::memcpy(slot.data() + kPageSize, &tr, sizeof(tr));
+    return slot;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- FilePageStore
@@ -41,94 +76,300 @@ FilePageStore::FilePageStore(std::string path) : path_(std::move(path)) {
     if (p.has_parent_path()) {
         fs::create_directories(p.parent_path(), ec);
     }
+    doublewrite_ = !env_set("WAL_NO_DOUBLEWRITE");
     created_ = !io::exists_raw(path_.c_str());
     fd_ = io::open_rw(path_.c_str());
+    if (fd_ < 0) {
+        init_error_ = "page store not open: " + path_;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    init_or_verify_locked();
+    if (init_error_.empty() && doublewrite_) sweep_dwb_slots_locked();
 }
 
 FilePageStore::~FilePageStore() {
     if (fd_ >= 0) io::close(fd_);
 }
 
+void FilePageStore::init_or_verify_locked() {
+    std::vector<std::byte> blk(kPageFileHeaderSize, std::byte{0});
+    const ssize_t n = io::pread(fd_, blk.data(), blk.size(), 0);
+    if (n < 0) {
+        init_error_ = "page file header read failed: " + path_;
+        return;
+    }
+
+    PageFileHeader hdr{};
+    if (n >= static_cast<ssize_t>(sizeof(hdr))) {
+        std::memcpy(&hdr, blk.data(), sizeof(hdr));
+    }
+
+    if (n >= static_cast<ssize_t>(sizeof(hdr)) && hdr.magic == kPageFileMagic) {
+        PageFileHeader probe = hdr;
+        probe.crc32c = 0;
+        if (crc_of(&probe, sizeof(probe)) != hdr.crc32c) {
+            init_error_ = "page file header checksum mismatch (bit rot?): " + path_;
+            return;
+        }
+        if (hdr.version != kPageFileVersion) {
+            init_error_ = "page file format v" + std::to_string(hdr.version) +
+                          " is not supported (this build speaks v" +
+                          std::to_string(kPageFileVersion) + "): " + path_;
+            return;
+        }
+        // 几何必须与编译期常量一致：槽位大小/槽数/基址任一不同，偏移就会
+        // 全部错位。宁可显式拒绝，也不能按错误的布局去读页。
+        if (hdr.page_size != kPageSize || hdr.slot_size != kPageSlotSize ||
+            hdr.dwb_slots != kDwbSlots ||
+            hdr.dwb_slot_size != kDwbSlotSize || hdr.dwb_base != kPageDwbBase ||
+            hdr.data_base != kPageDataBase) {
+            init_error_ = "page file geometry does not match this build: " + path_;
+            return;
+        }
+        return;
+    }
+
+    // 没有可识别的头部。只有**全零**才允许按新文件初始化：全零意味着这个
+    // 文件从未有过任何持久内容（新建后未及 fsync 就断电，或稀疏文件的洞）。
+    bool zero = n == 0 || all_zero(blk.data(), blk.size());
+    if (!zero) {
+        init_error_ =
+            "unrecognized page file: no v3 header and the first block is not "
+            "zero. Files created before the doublewrite layout (format v2) "
+            "cannot be read by this build — there is no migration path "
+            "(静默按新布局解读会把每一页都读错位置): " +
+            path_;
+        return;
+    }
+
+    PageFileHeader h{};
+    h.magic = kPageFileMagic;
+    h.version = kPageFileVersion;
+    h.flags = 1;   // 布局含 doublewrite 区
+    h.page_size = kPageSize;
+    h.slot_size = kPageSlotSize;
+    h.dwb_slots = kDwbSlots;
+    h.dwb_slot_size = kDwbSlotSize;
+    h.dwb_base = kPageDwbBase;
+    h.data_base = kPageDataBase;
+    h.crc32c = 0;
+    h.crc32c = crc_of(&h, sizeof(h));
+    std::memcpy(blk.data(), &h, sizeof(h));   // 其余字节保持全零
+
+    if (io::pwrite(fd_, blk.data(), blk.size(), 0) !=
+        static_cast<ssize_t>(blk.size())) {
+        init_error_ = "page file header write failed: " + path_;
+        return;
+    }
+    // 头部必须先于任何页槽持久：页槽的偏移由头部声明的几何决定，头部丢了
+    // 就等于整个文件不可解读。构造期就地 fsync 一次（每进程一次）。
+    if (io::fsync(fd_) != 0) {
+        init_error_ = "page file header fsync failed: " + path_;
+        return;
+    }
+    created_ = true;   // 名字可能刚出现，仍需刷目录项
+}
+
+void FilePageStore::sweep_dwb_slots_locked() {
+    std::vector<std::byte> slot(kDwbSlotSize);
+    bool found = false;
+    for (uint32_t i = 0; i < kDwbSlots; ++i) {
+        const uint64_t base = kPageDwbBase +
+                              static_cast<uint64_t>(i) * kDwbSlotSize;
+        DwbSlotTrailer tr;
+        if (io::pread(fd_, &tr, sizeof(tr), base + kPageSize) !=
+            static_cast<ssize_t>(sizeof(tr))) {
+            continue;   // 这个槽还没被分配（文件还没这么长）
+        }
+        if (tr.magic != kDwbSlotMagic) continue;
+        found = true;
+        if (io::pread(fd_, slot.data(), slot.size(), base) !=
+            static_cast<ssize_t>(slot.size())) {
+            continue;
+        }
+        // 槽自己的 CRC 不过 = 这块镜像本身被撕裂了：不能用（用了就是把
+        // 半新半旧的字节写进原位），但照样要作废，免得下次开机再试一遍。
+        if (page_trailer_crc(slot.data()) != tr.crc32c) continue;
+        if (write_page_slot_locked(static_cast<PageId>(tr.page_id),
+                                   slot.data())
+                .ok()) {
+            ++repaired_;
+        }
+    }
+    if (!found) return;
+    // 全部作废并落盘：此后任何一次读都不会再看到这些镜像。
+    if (!invalidate_dwb_slots_locked(kDwbSlots).ok()) return;
+    io::fsync(fd_);
+}
+
+Status FilePageStore::invalidate_dwb_slots_locked(size_t count) {
+    const uint32_t zero = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint64_t off = kPageDwbBase +
+                             static_cast<uint64_t>(i) * kDwbSlotSize + kPageSize;
+        if (io::pwrite(fd_, &zero, sizeof(zero), off) !=
+            static_cast<ssize_t>(sizeof(zero))) {
+            return Status::Err("doublewrite invalidation failed at slot " +
+                               std::to_string(i) + ": " + path_);
+        }
+    }
+    return Status::Ok();
+}
+
 Status FilePageStore::read(PageId id, std::vector<std::byte>& out) {
     std::lock_guard<std::mutex> lock(mutex_);
     out.assign(kPageSize, std::byte{0});
-    if (fd_ < 0) return Status::Err("page store not open: " + path_);
+    if (fd_ < 0 || !init_error_.empty()) {
+        return Status::Err(init_error_.empty() ? "page store not open: " + path_
+                                               : init_error_);
+    }
+
+    // 读己之写：本批已登记但还没落盘的页，直接给内存里的那份。旧实现
+    // write() 直接 pwrite，读会通过 OS 页缓存看到新内容；改成「sync 才写盘」
+    // 之后必须显式补上这一条，否则「写后未 sync 就重读」会拿到旧页。
+    for (const PendingPage& p : pending_) {
+        if (p.id == id) {
+            out = p.data;
+            return Status::Ok();
+        }
+    }
 
     // **必须读进槽位大小的临时缓冲**：pread 的目标缓冲若只有 kPageSize 而
     // 请求长度是 kPageSlotSize，每次读已有页都会越界写 16 字节——堆被静默
     // 破坏，MSVC Debug CRT 会在之后的 free 处弹断言对话框（表现为测试
     // 「挂死」；cdb 抓到的正是 _CrtDbgReport → MessageBox）。
     std::vector<std::byte> slot(kPageSlotSize);
-    const uint64_t off = id * static_cast<uint64_t>(kPageSlotSize);
+    const uint64_t off = kPageDataBase + static_cast<uint64_t>(id) * kPageSlotSize;
     const ssize_t n = io::pread(fd_, slot.data(), slot.size(), off);
     if (n < 0) return Status::Err("page read failed at id " + std::to_string(id));
     if (n < static_cast<ssize_t>(slot.size())) {
         // 文件尚不存在这一页（尾部短读）。保持零页即可：新页天然无内容，
         // 不算错误——尾部短读只可能是「槽位从未被完整写过」的新页。
-        // 槽位完整但内容损坏的情况走下面的校验路径，不会到这里。
         return Status::Ok();
     }
 
     PageTrailer tr;
     std::memcpy(&tr, slot.data() + kPageSize, sizeof(tr));
-    if (tr.magic != kPageTrailerMagic) {
-        // **全零槽位是「从未写过的页」，不是损坏**：pwrite 会把文件稀疏地
-        // 扩展到所写槽位的末尾，中间从未写过的槽位读出来就是全零（短读判定
-        // 只对文件尾有效，覆盖不了这种文件内部的洞）。真实写过的页尾块必然
-        // 带非零 magic，所以「整个槽位全零」可以安全地按新页处理。
-        // 撕裂写的残留不会是全零——它至少带着被写了一半的页数据。
-        bool all_zero = true;
-        for (std::byte b : slot) {
-            if (b != std::byte{0}) { all_zero = false; break; }
-        }
-        if (!all_zero) {
-            return Status::Err(
-                "page " + std::to_string(id) +
-                " is corrupt: trailer magic mismatch (torn page or bit rot; "
-                "the page image on disk cannot be trusted)");
-        }
-        return Status::Ok();   // out 已是零页
+    if (tr.magic == kPageTrailerMagic &&
+        page_trailer_crc(slot.data()) == tr.crc32c) {
+        std::memcpy(out.data(), slot.data(), kPageSize);   // 剥掉尾块
+        return Status::Ok();
     }
-    if (page_trailer_crc(slot.data()) != tr.crc32c) {
-        return Status::Err(
-            "page " + std::to_string(id) +
-            " is corrupt: trailer checksum mismatch (torn page or bit rot; "
-            "the page image on disk cannot be trusted)");
+    // **全零槽位是「从未写过的页」，不是损坏**：pwrite 会把文件稀疏地
+    // 扩展到所写槽位的末尾，中间从未写过的槽位读出来就是全零（短读判定
+    // 只对文件尾有效，覆盖不了这种文件内部的洞）。真实写过的页尾块必然
+    // 带非零 magic，所以「整个槽位全零」可以安全地按新页处理。撕裂写的
+    // 残留不会是全零——它至少带着被写了一半的页数据。
+    if (all_zero(slot.data(), slot.size())) return Status::Ok();
+
+    // 兜底：打开时的扫描已把上一进程的撕裂页修好，走到这里说明是**本进程
+    // 运行期**出现的损坏（pwrite 中途 I/O 失败等）。staging 里有完整镜像
+    // 就修，没有就显式报错。
+    if (repair_from_dwb_locked(id, out)) {
+        ++repaired_;
+        return Status::Ok();
     }
-    std::memcpy(out.data(), slot.data(), kPageSize);   // 剥掉尾块，只回页数据
-    return Status::Ok();
+    return Status::Err(
+        "page " + std::to_string(id) +
+        " is corrupt: trailer " +
+        (tr.magic == kPageTrailerMagic ? "checksum" : "magic") +
+        " mismatch and no valid doublewrite image (torn page or bit rot; "
+        "the page image on disk cannot be trusted)");
 }
 
-Status FilePageStore::write(PageId id, const std::vector<std::byte>& data) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (fd_ < 0) return Status::Err("page store not open: " + path_);
-    if (data.size() != kPageSize) {
-        return Status::Err("page write: size " +
-                           std::to_string(data.size()) +
-                           " != kPageSize (page " + std::to_string(id) + ")");
+bool FilePageStore::repair_from_dwb_locked(PageId id,
+                                           std::vector<std::byte>& out) {
+    if (!doublewrite_) return false;
+
+    std::vector<std::byte> slot(kDwbSlotSize);
+    for (uint32_t i = 0; i < kDwbSlots; ++i) {
+        const uint64_t base = kPageDwbBase +
+                              static_cast<uint64_t>(i) * kDwbSlotSize;
+        if (io::pread(fd_, slot.data(), slot.size(), base) !=
+            static_cast<ssize_t>(slot.size())) {
+            continue;   // 槽未分配（文件还没这么长）
+        }
+        DwbSlotTrailer tr;
+        std::memcpy(&tr, slot.data() + kPageSize, sizeof(tr));
+        if (tr.magic != kDwbSlotMagic || tr.page_id != id) continue;
+        if (page_trailer_crc(slot.data()) != tr.crc32c) continue;   // 槽自己撕裂
+        if (!write_page_slot_locked(id, slot.data()).ok()) {
+            return false;   // 修不好就报错，绝不假装成功
+        }
+        // 修复的持久化：pending_ 非空时不 fsync——那会把未完成的写页批次
+        // 一起刷下去，破坏「staging 先于原位」的顺序（不变量 1）。无 pending
+        // 时（恢复读页的常态）修复立刻持久；否则留给下一次 sync()。
+        if (pending_.empty()) io::fsync(fd_);
+        out.assign(slot.begin(), slot.begin() + kPageSize);
+        return true;
     }
-    PageTrailer tr;
-    tr.magic = kPageTrailerMagic;
-    tr.crc32c = page_trailer_crc(data.data());
-    tr.reserved = 0;
+    return false;
+}
 
-    // 数据 + 尾块一次 pwrite 写完整槽位，尽量缩小撕裂窗口；撕裂本身
-    // 由读取端的校验兜底（显式报错，绝不静默补零）。
-    std::vector<std::byte> slot(kPageSlotSize);
-    std::memcpy(slot.data(), data.data(), kPageSize);
-    std::memcpy(slot.data() + kPageSize, &tr, sizeof(tr));
-
-    const uint64_t off = id * static_cast<uint64_t>(kPageSlotSize);
-    const ssize_t n = io::pwrite(fd_, slot.data(), slot.size(), off);
-    if (n != static_cast<ssize_t>(slot.size())) {
+Status FilePageStore::write_page_slot_locked(PageId id, const std::byte* data) {
+    const std::vector<std::byte> slot = make_page_slot(data);
+    const uint64_t off = kPageDataBase + static_cast<uint64_t>(id) * kPageSlotSize;
+    if (io::pwrite(fd_, slot.data(), slot.size(), off) !=
+        static_cast<ssize_t>(slot.size())) {
         return Status::Err("page write failed at id " + std::to_string(id));
     }
     return Status::Ok();
 }
 
+Status FilePageStore::write_dwb_slot_locked(uint32_t slot, PageId id,
+                                            const std::byte* data) {
+    DwbSlotTrailer tr;
+    tr.magic = kDwbSlotMagic;
+    tr.crc32c = page_trailer_crc(data);
+    tr.page_id = id;
+    tr.reserved0 = 0;
+    tr.reserved1 = 0;
+
+    std::vector<std::byte> buf(kDwbSlotSize);
+    std::memcpy(buf.data(), data, kPageSize);
+    std::memcpy(buf.data() + kPageSize, &tr, sizeof(tr));
+
+    const uint64_t off = kPageDwbBase +
+                         static_cast<uint64_t>(slot) * kDwbSlotSize;
+    if (io::pwrite(fd_, buf.data(), buf.size(), off) !=
+        static_cast<ssize_t>(buf.size())) {
+        return Status::Err("doublewrite staging write failed for page " +
+                           std::to_string(id));
+    }
+    return Status::Ok();
+}
+
+Status FilePageStore::write(PageId id, const std::vector<std::byte>& data) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fd_ < 0 || !init_error_.empty()) {
+        return Status::Err(init_error_.empty() ? "page store not open: " + path_
+                                               : init_error_);
+    }
+    if (data.size() != kPageSize) {
+        return Status::Err("page write: size " +
+                           std::to_string(data.size()) +
+                           " != kPageSize (page " + std::to_string(id) + ")");
+    }
+    // 只登记，写盘留给 sync()：doublewrite 要求「整批 staging 落盘 → 整批
+    // 原位写」，散的 write 无法保证这个顺序。同一页重复登记时保留最后一份
+    // （BufferPool 每页每轮只写一次；重复登记会白占 staging 槽）。
+    for (auto& p : pending_) {
+        if (p.id == id) {
+            p.data = data;
+            return Status::Ok();
+        }
+    }
+    pending_.push_back(PendingPage{id, data});
+    return Status::Ok();
+}
+
 Status FilePageStore::sync() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (fd_ < 0) return Status::Err("page store not open: " + path_);
+    if (fd_ < 0 || !init_error_.empty()) {
+        return Status::Err(init_error_.empty() ? "page store not open: " + path_
+                                               : init_error_);
+    }
     // 新建页文件的**目录项**必须先持久化，再对内容 fsync。
     //
     // fsync(fd) 只保证文件内容落盘，不保证「这个文件名出现在目录里」。
@@ -146,10 +387,71 @@ Status FilePageStore::sync() {
         }
         dir_synced_ = true;
     }
-    if (io::fsync(fd_) != 0) {
-        return Status::Err("page store fsync failed: " + path_);
+
+    if (pending_.empty()) {
+        if (io::fsync(fd_) != 0) {
+            return Status::Err("page store fsync failed: " + path_);
+        }
+        return Status::Ok();
     }
+
+    size_t done = 0;
+    while (done < pending_.size()) {
+        const size_t batch = std::min<size_t>(pending_.size() - done, kDwbSlots);
+
+        if (doublewrite_) {
+            // 阶段 1：整批镜像写进 staging（此时**不动**原位页）。
+            for (size_t i = 0; i < batch; ++i) {
+                const Status st = write_dwb_slot_locked(
+                    static_cast<uint32_t>(i), pending_[done + i].id,
+                    pending_[done + i].data.data());
+                if (!st.ok()) return Status::Err(st.error());
+            }
+            // 不变量 1：staging 整批落盘之后才允许动原位页。
+            if (io::fsync(fd_) != 0) {
+                return Status::Err("doublewrite staging fsync failed: " + path_);
+            }
+
+            // 阶段 2：原位写 + fsync。这一步被撕裂时，阶段 1 的镜像就是
+            // 修复依据——打开页文件时扫到它，覆盖回原位。
+            for (size_t i = 0; i < batch; ++i) {
+                const Status st = write_page_slot_locked(
+                    pending_[done + i].id, pending_[done + i].data.data());
+                if (!st.ok()) return Status::Err(st.error());
+            }
+            if (io::fsync(fd_) != 0) {
+                return Status::Err("page store fsync failed: " + path_);
+            }
+
+            // 阶段 3：作废本批 staging 并落盘。崩溃在阶段 3 中间只会留下
+            // 「等于原位已持久内容」的镜像，再修一次是幂等的（不变量 3）。
+            const Status ist = invalidate_dwb_slots_locked(batch);
+            if (!ist.ok()) return ist;
+            if (io::fsync(fd_) != 0) {
+                return Status::Err("doublewrite invalidation fsync failed: " +
+                                   path_);
+            }
+        } else {
+            // 诊断路径（WAL_NO_DOUBLEWRITE=1）：直接原位写，用于量化
+            // doublewrite 的收益与代价。撕裂不再可修复。
+            for (size_t i = 0; i < batch; ++i) {
+                const Status st = write_page_slot_locked(
+                    pending_[done + i].id, pending_[done + i].data.data());
+                if (!st.ok()) return Status::Err(st.error());
+            }
+            if (io::fsync(fd_) != 0) {
+                return Status::Err("page store fsync failed: " + path_);
+            }
+        }
+        done += batch;
+    }
+    pending_.clear();
     return Status::Ok();
+}
+
+uint64_t FilePageStore::repaired_pages() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return repaired_;
 }
 
 // ------------------------------------------------------------------ BufferPool

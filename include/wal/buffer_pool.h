@@ -101,19 +101,128 @@ constexpr uint32_t kPageTrailerMagic = 0x50475452u;  // "PGTR"
 constexpr uint32_t kPageSlotSize =
     kPageSize + static_cast<uint32_t>(sizeof(PageTrailer));
 
-// 固定大小页的文件存储：第 id 页的槽位位于偏移 id * kPageSlotSize。
+// ---------------------------------------------------------------------------
+// doublewrite 区（页级撕裂的根治，design-c++17.md §12.6）
+//
+// 问题：PageTrailer CRC 只能**检测**页撕裂。页文件是页面内容的唯一副本，
+// 一旦 4 KB 原位写被断电截断，恢复读这一页就必然失败——redo 需要它做
+// 部分覆盖的基底，读不出来整个库就打不开。
+//
+// 做法（InnoDB 式）：脏页先顺序写进 staging 槽并 fsync，再写原位；崩溃后
+// 原位页损坏时，staging 里有一份**校验完整的镜像**可以原地修复。每批协议：
+//
+//     staging 写 → fsync → 原位写 → fsync → 作废 staging → fsync
+//
+// 三条不变量（任一被破坏都会**静默丢数据**，评审时逐条核对）：
+//   1. staging 的 fsync 严格早于原位写——否则撕裂时 staging 也不完整；
+//   2. **staging 里的镜像永不旧于原位已持久内容**：每次写页都先过 staging，
+//      且 staging 的 fsync 在原位写之前。因此「用 staging 覆盖原位」只会
+//      前滚到本批要写的版本，不可能把页回退；
+//   3. 作废只在**本批原位写 fsync 之后**。作废阶段崩溃只会留下「等于原位
+//      内容」的镜像，再修一次是幂等的。
+//
+// **修复发生在打开页文件时**（构造器里扫一遍 staging），不在读路径上：
+// 撕裂只可能由断电产生，而断电必然终结进程——所以「撕裂页」只存在于
+// 「上一个进程留下的文件」里。打开时一次性修掉，比让每次 read 都可能
+// 触发修复更确定，也不会把「这一页的备份还算不算数」变成跨批次的时序问题。
+// （读路径仍保留一次兜底扫描：真实磁盘的 pwrite 中途 I/O 失败也能撕裂页。）
+//
+// 槽位数 kDwbSlots 就是单批上限：超过就分批（每批 3 次 fsync），因为整批
+// staging 必须全部落盘后才能开始原位写。
+// ---------------------------------------------------------------------------
+constexpr uint32_t kDwbSlots = 64;
+constexpr uint32_t kDwbSlotTrailerSize = 32;
+constexpr uint32_t kDwbSlotSize = kPageSize + kDwbSlotTrailerSize;
+
+// 页文件布局 v3（**与 v2 不兼容，且无迁移工具**：v2 文件没有头部，无法
+// 与「全零的新文件」区分，只能显式拒绝——静默按新布局解读会把每一页都
+// 读错位置）：
+//
+//   [0, 4096)                       PageFileHeader
+//   [4096, 4096 + 64*4128)          doublewrite staging 槽（4096 + 32 尾块）
+//   kPageDataBase + id*4112         第 id 页的槽位（4096 + 16 尾块；id 从 1 起）
+//
+// staging 放在**头部之后**而不是「文件尾部」：页槽按 id 稀疏增长，尾部预留
+// 会与高 id 页槽冲突；固定区段才能让偏移与页数无关。
+constexpr uint64_t kPageFileHeaderSize = kPageSize;
+constexpr uint64_t kPageDwbBase = kPageFileHeaderSize;
+constexpr uint64_t kPageDataBase =
+    kPageDwbBase + static_cast<uint64_t>(kDwbSlots) * kDwbSlotSize;
+constexpr uint32_t kPageFileMagic = 0x5047464Cu;   // "PGFL"
+constexpr uint16_t kPageFileVersion = 3;
+constexpr uint32_t kDwbSlotMagic = 0x44574253u;    // "DWBS"
+
+#pragma pack(push, 1)
+struct PageFileHeader {
+    uint32_t magic;          // kPageFileMagic
+    uint16_t version;        // kPageFileVersion
+    uint16_t flags;          // bit0 = 布局含 doublewrite 区
+    uint32_t page_size;      // kPageSize
+    uint32_t slot_size;      // kPageSlotSize
+    uint32_t dwb_slots;      // kDwbSlots
+    uint32_t dwb_slot_size;  // kDwbSlotSize
+    uint64_t dwb_base;       // kPageDwbBase
+    uint64_t data_base;      // kPageDataBase
+    uint32_t crc32c;         // 覆盖本结构（本字段置 0 后计算）
+    uint32_t reserved0;
+    uint64_t reserved1;
+    uint64_t reserved2;
+};
+static_assert(sizeof(PageFileHeader) == 64, "page file header must be 64B");
+
+// staging 槽的尾块：与页槽一样自带 CRC，另带页码。**magic 归零 = 这个槽
+// 已作废**（本批原位写已 fsync，镜像不再需要），所以「有效槽」永远只属于
+// 一次未完成的写页批次。
+struct DwbSlotTrailer {
+    uint32_t magic;    // kDwbSlotMagic；0 = 已作废
+    uint32_t crc32c;   // 覆盖槽内页数据
+    uint64_t page_id;
+    uint64_t reserved0;
+    uint64_t reserved1;
+};
+static_assert(sizeof(DwbSlotTrailer) == kDwbSlotTrailerSize,
+              "dwb slot trailer size mismatch");
+#pragma pack(pop)
+
+// 固定大小页的文件存储：第 id 页的槽位位于 kPageDataBase + id * kPageSlotSize。
 class FilePageStore : public PageStore {
 public:
     explicit FilePageStore(std::string path);
     ~FilePageStore() override;
 
     Status read(PageId id, std::vector<std::byte>& out) override;
+    // 只登记待写页，真正的写盘在 sync() 里按 doublewrite 协议分批完成。
+    // 语义仍然满足 PageStore 的约定：sync() 成功前数据不视为已持久化。
     Status write(PageId id, const std::vector<std::byte>& data) override;
     Status sync() override;
 
     const std::string& path() const noexcept { return path_; }
 
+    // 本次进程生命周期内由 staging 修复过的页数。仅用于验证/观测：
+    // 撕裂注入下它必须 > 0，否则「零显式损坏」可能只是没走到修复路径。
+    uint64_t repaired_pages() const;
+
 private:
+    struct PendingPage {
+        PageId id;
+        std::vector<std::byte> data;
+    };
+
+    // 构造期握手：新建文件写头部；已存在的文件校验头部/几何/CRC。
+    // 失败信息存进 init_error_，由 read/write/sync 显式报出——构造不能
+    // 返回 Status，而「静默降级成无头文件的旧布局」是不能接受的。
+    void init_or_verify_locked();
+    // 构造期调用：把上一进程留下的「未作废 staging 槽」全部应用回原位页，
+    // 然后作废它们。撕裂页就是在这里被修好的（早于任何 read / redo）。
+    void sweep_dwb_slots_locked();
+    // 作废 [0, count) 号槽：只把 tail 的 magic 写零（4 字节），不整槽清零。
+    Status invalidate_dwb_slots_locked(size_t count);
+    Status write_page_slot_locked(PageId id, const std::byte* data);
+    Status write_dwb_slot_locked(uint32_t slot, PageId id, const std::byte* data);
+    // 读原位槽失败后：在 staging 里找该页的完整镜像并修复原位槽（兜底，
+    // 正常路径由 sweep_dwb_slots_locked 在打开时处理干净）。
+    bool repair_from_dwb_locked(PageId id, std::vector<std::byte>& out);
+
     std::string path_;
     int fd_{-1};
     // 构造时这个文件是否**新建**的。新建的页文件必须先让目录项持久化，
@@ -122,7 +231,13 @@ private:
     // 就永久丢了（redo 只从检查点起）。
     bool created_{false};
     bool dir_synced_{false};
-    std::mutex mutex_;
+    // 诊断开关（WAL_NO_DOUBLEWRITE=1）：关掉 staging 路径，用于量化
+    // doublewrite 的收益与代价。**不是受支持的配置**，只做 A/B 取证。
+    bool doublewrite_{true};
+    std::string init_error_;
+    std::vector<PendingPage> pending_;
+    uint64_t repaired_{0};
+    mutable std::mutex mutex_;
 };
 
 struct BufferPoolOptions {
