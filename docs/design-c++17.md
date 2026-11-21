@@ -2207,8 +2207,10 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### 10.3 测试清单 `[已实现]`
 
-九个 ctest 目标，`FAULT_INJECTOR` ON/OFF 两轮均 12/12 通过，
-总耗时约 18 秒：
+18 个 ctest 目标。断电注入的三个目标（`powercut` / `torn` / `metadata`）
+是分钟级的（每个断电点都要重启一次进程、跑完整工作负载），其余目标以
+`recovery` 为主导（本机慢盘上约 2.5 分钟，其余合计十几秒）。修复前用过
+「ON/OFF 两轮 × 全绿」作为门槛，现在由 `ci/run_checks.sh` 的矩阵承担。
 
 | 目标 | 覆盖 |
 |------|------|
@@ -2222,6 +2224,14 @@ ctest --test-dir build -C Release --output-on-failure
 | `wal_ckpt_test` | 检查点的 17 个用例（顺序 / 跨重启恢复 / 损坏处理 / ATT / 异步 / 并发） |
 | `wal_retention_test` | 保留策略 10 个用例（水位 / 守卫 / 回收 / 回收后恢复） |
 | `wal_shipper_test` | 复制消费者 4 个用例（只发已持久化 / 拒绝即停 / 重启续传 / 解开回收阻塞） |
+| `wal_lock_test` | 行锁冲突 / 死锁避免 / 锁表语义 |
+| `wal_segindex_test` | 稀疏索引边车（写读一致 / 损坏侧车不影响读 / 缺段回退） |
+| `wal_bgthread_test` | 写线程组提交 / 后台刷盘 vs 更新 / 条件变量 worker |
+| `wal_cvworker_probe` | 条件变量触发因素的独立四形状二分（不依赖 WAL，便于跨工具链复现） |
+| `wal_fuzz_test` | 字节级模糊测试（固定种子 + 轮数，CI 里跑；见 roadmap 4.2 的已知开放项） |
+| `wal_powercut_test` | 断电注入：未 fsync 的写整条消失（§12.1，208 点） |
+| `wal_torn_test` | 断电注入：在途写被截断在任意字节（§12.4，389 点） |
+| `wal_meta_test` | 断电注入：rename / unlink / create 未持久（§12.5，284 点） |
 
 `tests/checkpoint_test.cpp` 中与 ATT 相关的四个用例：
 
@@ -2722,6 +2732,15 @@ data/wal/
 （组提交 / 检查点顺序 / manifest rename / 目录 fsync / WAL-before-page）
 在崩溃一致性下的整体回归。
 
+三个注入模式共用同一份工作负载与判据（`tests/powercut_common.h`），各自只
+注入一个故障维度、互补而非替代：
+
+| 模式 | 用例 | 注入什么 | 断电点数 |
+|---|---|---|---|
+| 内容丢失 | `powercut_test.cpp` | 未 fsync 的写整条消失（§12.1） | 208 |
+| 内容撕裂 | `torn_test.cpp` | 在途写被截断在任意字节（§12.4） | 389 |
+| 目录项丢失 | `meta_test.cpp` | rename / unlink / create 未持久（§12.5） | 284 |
+
 ### 12.1 模型
 
 - **影子页缓存**：`FAULT_INJECTOR` 构建下，`io::pwrite` 只把数据放进按路径
@@ -2761,15 +2780,20 @@ data/wal/
 
 ### 12.3 模型边界（解读结论必须知道）
 
-- 元数据操作（rename / unlink / 目录项）在模型中**立即持久**——本验证
+- 元数据操作（rename / unlink / 目录项）在本节的模型中**立即持久**——本节
   证明不了目录项持久性（Windows 无 dir fsync 等价原语，见 wal_io.h 的
-  平台语义说明）；
+  平台语义说明）。目录项丢失由 §12.5 的独立模式注入；
 - 默认模型**无 torn write**：一次写要么全在影子、要么不落盘；页级撕裂由
   PageTrailer CRC 防御（损坏显式报错），段尾撕裂由段管理器 torn-tail 逻辑
   防御。撕裂本身由 §12.4 的独立模式注入，两者互补——本节的结论只对
   「整条写丢失」成立；
-- 组提交批处理时序非确定，断电点分布每次运行不同——多轮运行可扩大覆盖；
-- 元数据丢失注入与真实断电报告仍未覆盖（roadmap 1.2 / 1.5）。
+- 组提交批处理时序非确定，**断电点总数与各类占比每次运行都不同**
+  （同一份二进制复跑：powercut 207/208、torn 388/389 且显式损坏 34→45、
+  meta 284）。下文各节的数字都是「那一次运行」的实测值，不是常量；
+  跨运行只能比较**类别构成**（例如「显式损坏全部来自页撕裂、WAL 记录 0」），
+  不能比较绝对条数；
+- 三种模式各自只注入一个维度（内容丢失 / 内容撕裂 / 目录项丢失），**没有
+  组合注入**；真实断电报告仍未覆盖（roadmap 1.5）。
 
 ### 12.4 torn-write 注入 `[已实现]`
 
@@ -2808,3 +2832,64 @@ torn-tail 截断在每一条被撕裂的记录上都正确工作，截断点之�
 在事件轨迹里只有 2 次 pwrite，都是段头），断电时这些记录因为已进 OS 页
 缓存而不会丢——powercut 实际只验证了「进程被杀」。改为 `io::pwrite` 后
 事件数 115 → 208，断电语义才真正收紧（未 fsync 的记录会丢）。
+
+### 12.5 元数据丢失注入 `[已实现]`
+
+`tests/meta_test.cpp`，与 `powercut_test.cpp` / `torn_test.cpp` 共用
+`tests/powercut_common.h`（同一份工作负载与判据，只改**工作负载形状**与
+故障模型）。
+
+**要解决的问题**：12.1 / 12.4 的模型把 rename / unlink / 目录项变更当作
+**立即持久**。这是模型的一等偏差——POSIX 上目录项要 `fsync_dir` 才持久，
+Windows 上 `io::fsync_dir` 恒返回 `kUnsupported`（没有等价原语）。结果是
+「引擎有没有在该刷目录的地方刷」这件事此前**零验证覆盖**：漏刷一次不会
+报错，只在真实断电后表现为「清单说有的段不见了」或「rename 没生效」。
+
+**模型**（`power_sim_enable_meta(crash_at, ignore_dir_sync)`）：
+
+- 目录项操作统一收敛到 `io::rename_file` / `io::remove_file` / `io::open_rw`
+  的新建判定。此前 manifest / seg_index / segment_manager 直接调
+  `std::filesystem`，模型层完全看不见——与「WAL 记录写用 `::lseek + ::write`
+  绕过模拟层」是同一类漏洞（§12.4 末段）。
+- 每个操作**立即生效**（后续 open / stat / read 都看得见，等价 OS 页缓存），
+  同时记入所属目录的「未持久表」；`io::fsync_dir(dir)` 才清算这张表。
+- 断电瞬间按**逆序撤销**所有未持久操作：create → 文件不存在；rename →
+  目标恢复旧内容、源文件仍在（`.tmp` 残留）；unlink → 文件复活
+  （「删了但没持久」的真实形态）。
+- 撤销前先**关闭所有已知 fd**：Windows 上仍被打开的目录项既不能删也不能
+  改名（`_open` 不带 `FILE_SHARE_DELETE`），不先关就等于只覆盖了一半。
+- 记账口径：`fsync_dir` 返回非 `kFailed` 即视为持久。要验证的正是「引擎
+  有没有在该刷的地方刷」——那是它唯一能控制的事；平台是否兑现（Windows 上
+  永远 `kUnsupported`）由 `ignore_dir_sync=true` 单独量化，不混进日常门禁。
+- **严格 POSIX 口径：对文件内容 fsync 不会让它的目录项持久。** ext4 / XFS
+  事实上会在 fsync 新文件时顺带提交目录项，把那个实现细节写进模型等于替
+  平台开脱，「新建文件后忘了刷目录」这种真实缺口就测不出来了。
+
+**工作负载形状**（与 powercut / torn 共用骨架，只改形状）：段容量 2 KB 强制
+滚动（一次完整运行产生 13 次 CREATE / 6 次 RENAME / 6 次 UNLINK / 12 次
+fsync_dir），每个检查点之后 `discard_before(durable_lsn)`——回收是唯一会
+触发 unlink 与「清单 rename 覆盖已存在目标」的路径。
+
+**结果**（2026-11-21，Release，故障注入 ON）：**284 个断电点全部通过**，
+`recover ok 247`、`no-ckpt 37`、显式损坏 0、页不可读 0、核验 1976 页。
+即：目录项丢失后引擎要么恢复正常（清单失效 → 全量扫描自愈；段复活 →
+重写清单），要么在检查点尚未持久时显式拒绝——**没有一次静默丢失或
+半新半旧**。
+
+**测出的真缺陷（已修）**：`FilePageStore` 新建页文件后**从不刷父目录**。
+`fsync(fd)` 只背书内容，不背书「这个名字存在于目录里」；目录项丢失 = 整个
+页文件消失而 WAL 完好——恢复会「成功」，页却全部读成零页（短读被
+`FilePageStore::read` 当成「从未写过的页」，返回零页且不报错），是**静默
+丢数据**。定向 A/B（同一组 6 个断电点）：关掉这行 `fsync_dir` → 3 个点
+共 32 项检查失败（`page 1 got "" want "V008"（已提交数据丢失）`）；打开 →
+0 失败。
+
+**Windows 风险量化**（`WAL_META_IGNORE_DIR_SYNC=1`，`fsync_dir` 全部视为
+空操作）：14 个抽样断电点里 11 个以「no checkpoint found」拒绝恢复——目录项
+一条都留不下时，清单 / 段 / 检查点会一起消失。这**不是**引擎缺陷，而是
+平台能力边界，必须写成运维约束：本引擎的目录项持久性依赖 POSIX 的
+`fsync(dir)`；部署在 Windows 上要接受「目录项可能丢失」，或者改用 POSIX。
+
+**模型边界**：mkdir 不在模型内（只覆盖文件级目录项 create / rename /
+unlink）；目录项丢失与数据撕裂是两个独立维度，**没有组合注入**（torn +
+meta 的叠加是后续项）。

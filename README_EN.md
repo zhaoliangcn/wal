@@ -18,8 +18,8 @@ A C++17 WAL (Write-Ahead Log) engine design-validation implementation centered o
 | Recovery | ARIES Analysis (ATT + chain validation), Redo / Undo (CLR, DPT integration); recovery is refused on broken chains |
 | Transactions and pages | `Transaction` (log-before-page, durable commit, abort/CLR), `BufferPool` (WAL-before-page, recLSN), `LockManager` (strict 2PL) |
 | Checkpoint and retention | ATT/DPT persistence, four-dimensional truncation, replication consumer shipper; the backup side has a watermark registration interface only |
-| Validation | 16 ctest targets; fault injection; two-process per-event power-cut simulation (251 cut points); Windows/Linux CI matrix |
-| Not covered | Performance benchmarks and metrics, torn-write / metadata-loss injection, real power-loss validation, archive / backup tools, production monitoring |
+| Validation | 18 ctest targets; fault injection; two-process per-event power-cut simulation with three injection modes (208 lost-write / 389 torn-write / 284 metadata-loss cut points); Windows/Linux CI matrix |
+| Not covered | Recovering from page-level tearing (needs doublewrite), real power-loss validation, archive / backup tools, production monitoring |
 
 See [`docs/design-c++17.md`](docs/design-c++17.md) for the authoritative design and implementation status, and [`docs/roadmap.md`](docs/roadmap.md) for known gaps and priorities. [`docs/design.md`](docs/design.md) is deprecated; do not rely on it.
 
