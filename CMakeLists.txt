@@ -154,6 +154,14 @@ add_executable(wal_shipper_test tests/shipper_test.cpp)
 target_link_libraries(wal_shipper_test PRIVATE wal)
 add_test(NAME shipper COMMAND wal_shipper_test ship_data)
 
+# 长稳压测（roadmap 4.3）：4 写线程 + 周期检查点 + 周期回收 + shipper 复制。
+#
+# ctest 里注册的是**短跑**（20s）：它验证工具本身、判据与恢复收尾都在工作，
+# 顺带在每次 CI 里压一遍并发/回收路径。24h 验收用同一条命令行把 seconds 加长、
+# 并加上 rate 限速（避免一天写掉几百 GB）：
+#   wal_soak_test soak_data 86400 rate=50 ckpt_ms=5000 reclaim_ms=2000
+add_executable(wal_soak_test tests/soak_test.cpp)
+target_link_libraries(wal_soak_test PRIVATE wal)
 
 # 恢复路径确定性模糊测试。可用环境变量 WAL_FUZZ_SEED 重放失败用例
 add_executable(wal_fuzz_test tests/fuzz_test.cpp)
@@ -195,7 +203,9 @@ add_test(NAME bgthread COMMAND wal_bgthread_test)
 add_test(NAME cvprobe  COMMAND wal_cvworker_probe 200)
 add_test(NAME retention COMMAND wal_retention_test)
 add_test(NAME fuzz     COMMAND wal_fuzz_test 20240617 120 24)
-
+# 长稳压测的短跑：判据见 tests/soak_test.cpp 文件头。20s 是刻意选的——
+# 短到能进 CI，长到足以让段滚动、回收与检查点各发生几十次。
+add_test(NAME soak     COMMAND wal_soak_test soak_data 20 ckpt_ms=1500 reclaim_ms=700)
 # 模糊测试也覆盖 Analysis：随机日志扫描后不得臆造事务状态
 # ---------------------------------------------------------------------------
 # ASan 运行时 DLL 随测试目标一起输出。
@@ -213,7 +223,7 @@ if(ENABLE_ASAN AND MSVC)
             wal_analysis_test wal_buffer_pool_test wal_redo_test
             wal_txn_test wal_ckpt_test wal_lock_test wal_segindex_test
             wal_bgthread_test wal_cvworker_probe wal_retention_test
-            wal_shipper_test wal_fuzz_test)
+            wal_shipper_test wal_fuzz_test wal_soak_test)
         if(ENABLE_BENCH)
             list(APPEND _wal_test_targets wal_bench)
         endif()

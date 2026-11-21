@@ -18,7 +18,7 @@
 | 恢复 | ARIES Analysis（ATT + 链校验）、Redo / Undo（CLR、DPT 接入）；链断裂时拒绝恢复；Undo 前校验「页当前值 == 待回滚记录的 after-image」，无锁事务误用（回滚会覆盖已提交值）在写 CLR 之前被拒；读路径为 32 KiB 块读 + Undo 链窗口预读（1024 条链的 pread 2064 → 5） |
 | 事务与页 | `Transaction`（先日志后页、commit 持久化、abort/CLR）、`BufferPool`（WAL-before-page、recLSN）、`LockManager`（严格 2PL） |
 | 检查点与保留 | ATT/DPT 落盘、四维截断、复制消费者 shipper；备份侧只有水位登记接口 |
-| 验证 | 18 个 ctest 目标；故障注入；两进程逐事件断电模拟，三种注入模式（内容丢失 294 点 / 内容撕裂 473 点·显式损坏 0·staging 修复 633 页 / 目录项丢失 369 点）；doublewrite 页级自愈（写入放大 2.005×）；Windows/Linux CI 矩阵 |
+| 验证 | 19 个 ctest 目标；故障注入；两进程逐事件断电模拟，三种注入模式（内容丢失 294 点 / 内容撕裂 473 点·显式损坏 0·staging 修复 633 页 / 目录项丢失 369 点）；doublewrite 页级自愈（写入放大 2.005×）；长稳压测（4 写线程 + 周期检查点 + 周期回收 + shipper，判据见 design §10.7）；Windows/Linux CI 矩阵 |
 | 未覆盖 | 真实断电验证、页文件 v2→v3 迁移工具、归档/备份工具、生产监控 |
 
 详见 [`docs/design-c++17.md`](docs/design-c++17.md)（权威设计与实现状态）和 [`docs/roadmap.md`](docs/roadmap.md)（后续方向与优先级）。[`docs/design.md`](docs/design.md) 已废弃，请勿参考。
