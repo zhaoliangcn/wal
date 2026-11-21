@@ -138,6 +138,23 @@ add_test(NAME shipper COMMAND wal_shipper_test ship_data)
 add_executable(wal_fuzz_test tests/fuzz_test.cpp)
 target_link_libraries(wal_fuzz_test PRIVATE wal)
 
+# 基准（不是测试，**不注册进 ctest**）。
+#
+# 为什么单独一个目标：基准要的是真实 fsync 与真实页文件，跑一遍是分钟级，
+# 且数字依赖机器（磁盘、文件系统、杀毒的实时扫描），放进 CI 只会拖慢流水线
+# 并产生没人看的数字。它只做编译期检查（CI 会构建，但不运行）。
+option(ENABLE_BENCH "Build wal_bench benchmark target (not part of ctest)" ON)
+if(ENABLE_BENCH)
+    add_executable(wal_bench
+        bench/main.cpp
+        bench/bench_workload.cpp
+        bench/bench_recovery.cpp
+    )
+    # 基准用 "bench/..." 形式包含自己的头文件，故把仓库根加入搜索路径
+    target_include_directories(wal_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(wal_bench PRIVATE wal)
+endif()
+
 enable_testing()
 add_test(NAME smoke    COMMAND wal_smoke)
 add_test(NAME recovery COMMAND wal_recovery_test)
@@ -165,11 +182,16 @@ if(ENABLE_ASAN AND MSVC)
     get_filename_component(_asan_dll_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
     file(GLOB _asan_dlls "${_asan_dll_dir}/clang_rt.asan*_dynamic-x86_64.dll")
     if(_asan_dlls)
-        foreach(_t wal_smoke wal_recovery_test wal_fault_test wal_powercut_test
-                   wal_analysis_test wal_buffer_pool_test wal_redo_test
-                   wal_txn_test wal_ckpt_test wal_lock_test wal_segindex_test
-                   wal_bgthread_test wal_cvworker_probe wal_retention_test
-                   wal_shipper_test wal_fuzz_test)
+        set(_wal_test_targets
+            wal_smoke wal_recovery_test wal_fault_test wal_powercut_test
+            wal_analysis_test wal_buffer_pool_test wal_redo_test
+            wal_txn_test wal_ckpt_test wal_lock_test wal_segindex_test
+            wal_bgthread_test wal_cvworker_probe wal_retention_test
+            wal_shipper_test wal_fuzz_test)
+        if(ENABLE_BENCH)
+            list(APPEND _wal_test_targets wal_bench)
+        endif()
+        foreach(_t ${_wal_test_targets})
             add_custom_command(TARGET ${_t} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         ${_asan_dlls} $<TARGET_FILE_DIR:${_t}>)
