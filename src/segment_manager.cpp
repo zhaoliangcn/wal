@@ -636,10 +636,15 @@ Status SegmentManager::append(const WalRecord& rec) {
         pending_start_lsn_ = false;
     }
 
-    if (::lseek(fd_, static_cast<off_t>(write_off_), SEEK_SET) < 0) {
-        return io_err("lseek failed", current_path_);
-    }
-    const ssize_t n = ::write(fd_, buf.data(), buf.size());
+    // **必须走 io::pwrite，不能用 ::lseek + ::write。**
+    // 记录写曾经是 lseek+write，直接落到 CRT 句柄上，于是完全绕过
+    // wal_io.h 的断电模拟层：模拟层看不到 WAL 记录的写，断电时也就
+    // 无从丢弃它们（::write 之后数据已在 OS 页缓存，_exit 不会丢），
+    // 结果是 powercut 测试实际只覆盖了「进程被杀」，而非真实断电，
+    // 且 torn-write 注入（需要截断在途写）在段文件上根本无从下手。
+    // 段头写与 patch_segment_start_lsn 早已走 io::pwrite，此处在行为上
+    // 与它们统一。
+    const ssize_t n = io::pwrite(fd_, buf.data(), buf.size(), write_off_);
     if (n < 0 || static_cast<size_t>(n) != buf.size()) {
         return io_err("write record failed", current_path_);
     }
