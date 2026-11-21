@@ -675,11 +675,24 @@ Result<FlushResult> BufferPool::flush_dirty(WalEngine& wal) {
         // LSN，必然 < next_lsn）。显式拒绝，绝不把用法错误伪装成卡住。
         std::string beyond;
         {
-            const Lsn wal_end = wal.next_lsn();
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto& kv : pages_) {
                 Page& p = *kv.second;
                 if (!p.dirty) continue;
+                // ⚠️ wal_end 必须在**观察到这一页的 page_lsn 之后**读。
+                //
+                // 原实现把 `wal.next_lsn()` 提到加锁之前读一次。于是有：
+                //   T1 读 wal_end = 82
+                //   T2 append 拿到 LSN 85，apply_bytes 把 page_lsn 写成 85
+                //   T1 加锁看到 page_lsn 85 → 「越过 WAL 末尾」→ 误报
+                // 那不是未来的 LSN，而是**过期的上界**。next_lsn 单调递增，
+                // 后读必然覆盖先写，所以逐页读（原子 load，开销与一次内存
+                // 访问同量级）就消除了这个窗口。
+                //
+                // 长稳压测（roadmap 4.3）在 4 写线程下 1 秒内就命中了它：
+                // 这类假阳性会让 abort 的收尾直接失败，进而让整个事务层
+                // 在最不相干的地方停摆。
+                const Lsn wal_end = wal.next_lsn();
                 if (beyond.empty() && p.page_lsn >= wal_end &&
                     p.page_lsn != kNullLsn) {
                     beyond = "page " + std::to_string(p.id) +
