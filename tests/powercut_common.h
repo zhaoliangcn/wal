@@ -300,6 +300,11 @@ struct VerifyPolicy {
     // torn 模式置 true：允许「显式损坏」——页/段/清单校验失败后引擎报错。
     // 无论是否允许，静默的半新半旧一律判失败。
     bool allow_explicit_corruption{false};
+    // **页级撕裂是否豁免**。doublewrite 落地后 torn 用例必须置 false：
+    // 页撕裂要么被 staging 镜像修复、要么被 redo 覆盖，再出现「页读不出来」
+    // 就是缺陷（§12.6）。与上一项分开是有意的——撕裂落在段头 / 清单 / 记录
+    // 中部时，引擎显式拒绝启动仍然是正确行为，不该让这条门禁误伤它。
+    bool allow_page_corruption{true};
 };
 
 struct Stats {
@@ -316,6 +321,9 @@ struct Stats {
     uint64_t open_explicit_corruption{0};
     uint64_t pages_verified{0};
     uint64_t pages_unreadable{0};
+    // 由 doublewrite staging 修复回来的页数（§12.6）。撕裂注入下必须 > 0，
+    // 否则「零显式损坏」可能只是没走到修复路径——两个数字要一起看。
+    uint64_t pages_repaired{0};
 };
 
 // 错误文本是否明确指向「数据损坏」（= 项目设计内的显式失败）。
@@ -392,9 +400,26 @@ inline void verify_after_crash(const std::string& data_dir,
         ++*failed;
         return;
     }
-    auto store =
-        std::unique_ptr<PageStore>(new FilePageStore(data_dir + "/pages.dat"));
+    FilePageStore* fstore = new FilePageStore(data_dir + "/pages.dat");
+    auto store = std::unique_ptr<PageStore>(fstore);
     BufferPool pool(std::move(store), BufferPoolOptions{8});
+
+    // 修复计数在**所有** return 分支上都要累加（恢复失败前可能已经修过页），
+    // 用 RAII 而不是在每个 return 前手写。
+    //
+    // **必须声明在 pool 之后**：RAII 逆序析构，若声明在前面，它的析构会跑在
+    // `pool`（→ `FilePageStore`）已经释放之后，`repaired_pages()` 就是在读
+    // 已释放对象。这个错误在 Release 下只是偶尔段错误（刚释放的内存往往还
+    // 可读），ASan 下必现 heap-use-after-free。
+    struct RepairTally {
+        const FilePageStore* store;
+        Stats* stats;
+        ~RepairTally() {
+            if (store != nullptr && stats != nullptr) {
+                stats->pages_repaired += store->repaired_pages();
+            }
+        }
+    } tally{fstore, stats};
 
     const auto rep = recover(wal, pool);
     if (!rep.ok()) {
@@ -416,6 +441,14 @@ inline void verify_after_crash(const std::string& data_dir,
             ++stats->recover_explicit_corruption;
             if (is_page_corruption(rep.error())) {
                 ++stats->recover_explicit_page;
+                if (!policy.allow_page_corruption) {
+                    std::fprintf(stderr,
+                                 "crash %llu: 页撕裂未被 doublewrite 修复"
+                                 "（§12.6 门禁）: %s\n",
+                                 static_cast<unsigned long long>(id),
+                                 rep.error().c_str());
+                    ++*failed;
+                }
             } else {
                 ++stats->recover_explicit_other;
             }
@@ -438,6 +471,14 @@ inline void verify_after_crash(const std::string& data_dir,
             if (policy.allow_explicit_corruption &&
                 is_explicit_corruption(pg.error())) {
                 ++stats->pages_unreadable;
+                if (!policy.allow_page_corruption) {
+                    std::fprintf(stderr,
+                                 "crash %llu: page %d 读不出且未被 doublewrite "
+                                 "修复（§12.6 门禁）: %s\n",
+                                 static_cast<unsigned long long>(id), p,
+                                 pg.error().c_str());
+                    ++*failed;
+                }
                 continue;
             }
             std::fprintf(stderr, "crash %llu: page %d unreadable: %s\n",
@@ -580,9 +621,10 @@ inline void print_stats(const Stats& s) {
                 static_cast<unsigned long long>(s.recover_explicit_corruption),
                 static_cast<unsigned long long>(s.recover_explicit_page),
                 static_cast<unsigned long long>(s.recover_explicit_other));
-    std::printf("    pages verified %llu | unreadable %llu\n",
+    std::printf("    pages verified %llu | unreadable %llu | dwb repaired %llu\n",
                 static_cast<unsigned long long>(s.pages_verified),
-                static_cast<unsigned long long>(s.pages_unreadable));
+                static_cast<unsigned long long>(s.pages_unreadable),
+                static_cast<unsigned long long>(s.pages_repaired));
 }
 
 // 主驱动。返回 0 = 全部核验通过。

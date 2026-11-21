@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "wal/buffer_pool.h"
+#include "wal/crc32c.h"
 #include "wal/wal_engine.h"
 
 using namespace wal;
@@ -471,7 +472,8 @@ void test_corrupt_page_detected(const std::string& base) {
         std::fstream f(data_path, std::ios::binary | std::ios::in |
                                       std::ios::out);
         CHECK(f.is_open());
-        f.seekp(static_cast<std::streamoff>(3) *
+        f.seekp(static_cast<std::streamoff>(kPageDataBase) +
+                static_cast<std::streamoff>(3) *
                     static_cast<std::streamoff>(kPageSlotSize) + 100);
         char c = 0;
         f.get(c);
@@ -491,6 +493,94 @@ void test_corrupt_page_detected(const std::string& base) {
         CHECK(store.read(9, other).ok());
         CHECK_MSG(other.size() == kPageSize, "未写页仍应可读（新页语义）");
     }
+    std::filesystem::remove(data_path, ec);
+}
+
+// B10: doublewrite 修复路径——「staging 已落盘、原位写撕裂、消费标记未推进」
+//
+// 这是 §12.6 协议要挡的那个断电现场。手工摆出来而不是靠注入，是为了让断言
+// 精确到字节：撕裂后的原位槽必须**由 staging 镜像修复**，而不是报错、
+// 更不是补零。
+void test_doublewrite_repair(const std::string& base) {
+    const std::string data_path = base + "/dwb.dat";
+    std::error_code ec;
+    std::filesystem::remove(data_path, ec);
+
+    std::vector<std::byte> before(kPageSize, std::byte{0});
+    std::vector<std::byte> after(kPageSize, std::byte{0});
+    std::memcpy(before.data(), "BEFORE", 6);
+    std::memcpy(after.data(), "AFTER", 5);
+
+    // 一次干净写入：gen=1，原位页 + 消费标记都落盘
+    {
+        FilePageStore store(data_path);
+        CHECK(store.write(4, before).ok());
+        CHECK(store.sync().ok());
+        CHECK_MSG(store.repaired_pages() == 0, "干净路径不应有修复");
+    }
+
+    // 摆现场：staging 槽 0 写 gen=2 的完整镜像；原位槽只留前 100 字节垃圾
+    // （尾块因此失效）；消费标记仍是 gen=1。
+    {
+        std::fstream f(data_path,
+                       std::ios::binary | std::ios::in | std::ios::out);
+        CHECK(f.is_open());
+
+        DwbSlotTrailer tr;
+        tr.magic = kDwbSlotMagic;
+        tr.crc32c = crc32c_extend(0xFFFFFFFFu, after.data(), after.size()) ^
+                    0xFFFFFFFFu;
+        tr.page_id = 4;
+        tr.reserved0 = 0;
+        tr.reserved1 = 0;
+        std::vector<std::byte> slot(kDwbSlotSize);
+        std::memcpy(slot.data(), after.data(), kPageSize);
+        std::memcpy(slot.data() + kPageSize, &tr, sizeof(tr));
+        f.seekp(static_cast<std::streamoff>(kPageDwbBase));
+        f.write(reinterpret_cast<const char*>(slot.data()),
+                static_cast<std::streamsize>(slot.size()));
+
+        std::vector<char> junk(100, static_cast<char>(0x7f));
+        f.seekp(static_cast<std::streamoff>(kPageDataBase) +
+                static_cast<std::streamoff>(4) *
+                    static_cast<std::streamoff>(kPageSlotSize));
+        f.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+        CHECK(f.good());
+    }
+
+    {
+        // 修复发生在**打开页文件时**（sweep），早于任何 read / redo：
+        // 破裂只可能由断电产生，而断电必然终结进程。
+        FilePageStore store(data_path);
+        CHECK_MSG(store.repaired_pages() == 1, "打开时应修好 1 页");
+        std::vector<std::byte> out;
+        const Status st = store.read(4, out);
+        CHECK_MSG(st.ok(), st.ok() ? "" : st.error().c_str());
+        CHECK_MSG(std::memcmp(out.data(), "AFTER", 5) == 0,
+                  "撕裂页必须由 staging 镜像修复");
+    }
+
+    // 修复必须落到原位页本身：把整个 staging 区抹成零后再读，仍应是
+    // AFTER。若修复只停留在内存，这一步会退回到「读不出来」。
+    {
+        std::fstream f(data_path,
+                       std::ios::binary | std::ios::in | std::ios::out);
+        CHECK(f.is_open());
+        std::vector<char> zeros(
+            static_cast<size_t>(kDwbSlots) * kDwbSlotSize, 0);
+        f.seekp(static_cast<std::streamoff>(kPageDwbBase));
+        f.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        CHECK(f.good());
+    }
+    {
+        FilePageStore store(data_path);
+        std::vector<std::byte> out;
+        const Status st = store.read(4, out);
+        CHECK_MSG(st.ok(), "修复后的原位页必须自足（staging 抹掉也能读）");
+        CHECK_MSG(std::memcmp(out.data(), "AFTER", 5) == 0,
+                  "修复后的内容必须是新的那一版");
+    }
+
     std::filesystem::remove(data_path, ec);
 }
 
@@ -518,6 +608,7 @@ int main() {
         {"page_content_persisted_across_reopen",
          test_page_content_persisted_across_reopen},
         {"corrupt_page_detected", test_corrupt_page_detected},
+        {"doublewrite_repair", test_doublewrite_repair},
     };
     for (const Case& c : cases) {
         std::printf("  %-36s ", c.name);

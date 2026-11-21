@@ -10,8 +10,12 @@
 // 被截断），不注入就永远测不到那条路径。
 //
 // 判据（见 common 的 VerifyPolicy）：
-//   · 允许显式失败：页 CRC / 段头 CRC / 记录 CRC / 清单校验失败后引擎报错
-//     拒绝——这正是项目「显式失败」哲学的正确行为；
+//   · **页级撕裂必须被修复**（roadmap 1.3 之后）：doublewrite staging 里有
+//     完整镜像就原地修好，否则 redo 覆盖。页读不出来 = 失败。这是本用例
+//     相对 1.1 时收紧的门禁——1.1 时它允许页撕裂显式报错，因为当时页文件
+//     是唯一副本、撕裂确实不可恢复；
+//   · 段头 / 记录 / 清单被撕裂时仍允许显式失败：引擎拒绝启动正是「显式
+//     失败」哲学的正确行为，与页撕裂是两件事；
 //   · 绝不允许静默损坏：恢复成功却读出半新半旧的值、已提交数据变回旧值、
 //     未提交数据（AAAA）留在盘上。
 //
@@ -53,6 +57,8 @@ int main(int argc, char** argv) {
     opt.spec.torn.enabled = true;
     opt.spec.torn.seed = seed;
     opt.policy.allow_explicit_corruption = true;
+    // 页撕裂不再豁免：doublewrite 之后它必须被自动修复（§12.6）。
+    opt.policy.allow_page_corruption = false;
 
     // 边界前缀。1/2/3 打在记录头 magic 里；47/48/49 打在 48 字节记录头
     // 边界；4095/4096/4111/4112 打在 4096 页数据与 16 字节尾块的接缝上。
