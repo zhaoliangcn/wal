@@ -449,6 +449,78 @@ void test_real_uncommitted_undo(const std::string& base) {
     CHECK_MSG(an2.active_txns.empty(), "回滚后不应再有活跃事务");
 }
 
+// T11: 无锁事务误用的结构化防御 —— 运行时 abort 路径（roadmap 1.4a）
+//
+// 场景是 lock_test L4 的「无锁版本」：锁缺失时没有任何东西阻止这类交错，
+// 而它的后果是**静默销毁已提交数据**。
+//
+//   T1（无锁）写 [0,4) "AAAA"→"BBBB"，保持 running
+//   T2（无锁）读到 "BBBB"，写 "BBBB"→"CCCC"，commit
+//   T1 abort → 若把 before-image "AAAA" 写回，T2 已提交的 CCCC 就没了
+//
+// 旧行为（WAL_UNDO_VERIFY=off 可复现）：abort 成功、页变成 AAAA、没有任何
+// 报错——那是最坏的一种失败。现在 abort 在写 CLR **之前**校验
+// 「页当前值 == 待回滚记录的 after-image」，不符即中止。
+void test_abort_rejects_clobber_of_committed(const std::string& base) {
+    Fixture f;
+    f.init(base, "txn_undo_guard", 16);
+
+    // 页 1 = "AAAA"（一条已提交的种子更新）
+    {
+        auto tid = allocate_txn_id();
+        Transaction seed(*f.wal, *f.pool, tid.value());
+        CHECK(seed.begin().ok());
+        CHECK(seed.update(1, 0, "AAAA", 4, "AAAA").ok());
+        CHECK(seed.commit().ok());
+    }
+
+    auto t1 = allocate_txn_id();
+    Transaction loser(*f.wal, *f.pool, t1.value());   // 无锁
+    CHECK(loser.begin().ok());
+    CHECK(loser.update(1, 0, "AAAA", 4, "BBBB").ok());
+    CHECK_MSG(read_page(*f.pool, 1, 0, 4) == "BBBB", "loser 的改动已上页");
+
+    // winner：无锁，读到的就是 loser 写下的 BBBB
+    {
+        auto t2 = allocate_txn_id();
+        Transaction winner(*f.wal, *f.pool, t2.value());
+        CHECK(winner.begin().ok());
+        CHECK(winner.update(1, 0, "BBBB", 4, "CCCC").ok());
+        CHECK(winner.commit().ok());
+    }
+    CHECK_MSG(read_page(*f.pool, 1, 0, 4) == "CCCC", "winner 的提交已在页上");
+
+    const Lsn lsn_before_abort = f.wal->next_lsn();
+    const size_t mismatches_before = undo_verify_mismatches();
+    const Status ab = loser.abort();
+
+    if (undo_verify_policy() == UndoVerify::kStrict) {
+        CHECK_MSG(!ab.ok(), "覆盖已提交值的回滚必须被拒绝，不能静默放行");
+        CHECK_MSG(ab.ok() || ab.error().find("after-image") != std::string::npos,
+                  "错误信息应指明「当前值 ≠ 待回滚记录的 after-image」");
+        CHECK_MSG(read_page(*f.pool, 1, 0, 4) == "CCCC",
+                  "被拒绝的回滚不得改页：已提交的 CCCC 必须还在");
+        // 拒绝发生在写 CLR 之前：日志一条都不能多。若先写 CLR 再校验，
+        // 这条 CLR 会在下一次恢复的 redo 里被无条件重放，把这次拒绝的
+        // 覆盖换个时间点补上。
+        CHECK_MSG(f.wal->next_lsn() == lsn_before_abort,
+                  "拒绝的回滚不得追加任何记录（尤其不能留 CLR）");
+        CHECK_MSG(undo_verify_mismatches() == mismatches_before + 1,
+                  "不符计数应 +1");
+        CHECK_MSG(loser.state() == TxnRunState::kRunning,
+                  "回滚失败后事务保持 running：由恢复期或重开引擎裁决");
+    } else {
+        // A/B 取证路径：off 精确复现旧行为。这里断言的是「损坏确实会发生」，
+        // 而不是通过——把它写出来是为了让 A/B 的差异可验证，而不是口头的。
+        CHECK_MSG(ab.ok(), "WAL_UNDO_VERIFY=off 时应按旧行为放行");
+        CHECK_MSG(read_page(*f.pool, 1, 0, 4) == "AAAA",
+                  "旧行为：loser 的 before-image 覆盖了已提交的 CCCC");
+    }
+
+    // loser 作用域在这里结束：析构会再试一次 abort（同样被拒），并把事务
+    // 留在活跃事务表里——这正是 fail-stop 的保守方向，不是缺陷。
+}
+
 // T9: 活跃事务表的生命周期
 //
 // 检查点的 ATT 来自这张表，所以「事务结束了却还留在表里」是个会持续
@@ -779,6 +851,8 @@ int main(int argc, char** argv) {
         {"interleaved_transactions", test_interleaved_transactions},
         {"crash_recovery_via_analysis", test_crash_recovery_via_analysis},
         {"real_uncommitted_undo", test_real_uncommitted_undo},
+        {"abort_rejects_clobber_of_committed",
+         test_abort_rejects_clobber_of_committed},
         {"registry_lifecycle", test_registry_lifecycle},
 #ifdef FAULT_INJECTOR
         {"commit_pending_retry", test_commit_pending_retry},

@@ -419,6 +419,57 @@ void test_new_page_read(const std::string& base) {
 }
 
 
+// B11: peek_bytes —— 只读快照，不标脏、不改 page_lsn（roadmap 1.4a 的地基）
+//
+// Undo 前置校验靠它回答「这一页此刻是什么」。它必须**没有副作用**：
+// 若顺手标脏，一条只读校验就会让页变脏，进而触发 flush_dirty 写盘、
+// 污染 DPT，把「检测」变成「制造写放大」。
+void test_peek_bytes_is_read_only(const std::string& base) {
+    const std::string wal_dir = base + "/peek_wal";
+    std::error_code ec;
+    std::filesystem::remove_all(wal_dir, ec);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    BufferPool pool(std::move(store), BufferPoolOptions{8});
+
+    // 页的 page_lsn 必须是「存在的 LSN」：flush_dirty 会把 WAL 刷到那里。
+    const auto u = wal.append(RecordType::UPDATE, 1, kNullLsn, body_of("u"));
+    CHECK(u.ok());
+    CHECK(wal.flush(u.value()).ok());
+    put_text(pool, 1, 0, "ABCD", u.value());
+    CHECK_MSG(pool.dirty_count() == 1, "前提：apply_bytes 之后页是脏的");
+    CHECK(pool.flush_dirty(wal).ok());
+    CHECK_MSG(pool.dirty_count() == 0, "前提：刷盘之后页是干净的");
+
+    const Result<Lsn> lsn_before = pool.page_lsn(1);
+    CHECK(lsn_before.ok());
+
+    const Result<std::vector<std::byte>> cur = pool.peek_bytes(1, 0, 4);
+    CHECK_MSG(cur.ok(), ("peek_bytes 应成功: " + (cur.ok() ? "" : cur.error())).c_str());
+    if (cur.ok()) {
+        CHECK_MSG(get_text(cur.value(), 0, 4) == "ABCD", "应读回页内当前字节");
+    }
+    CHECK_MSG(pool.dirty_count() == 0, "peek 不得把页标脏");
+    const Result<Lsn> lsn_after = pool.page_lsn(1);
+    CHECK_MSG(lsn_after.ok() && lsn_after.value() == lsn_before.value(),
+              "peek 不得改 page_lsn");
+
+    // 越界与空区间必须显式报错（调用方用法错误，不是「读到零」）
+    CHECK_MSG(!pool.peek_bytes(1, kPageSize - 1, 4).ok(), "跨页尾必须报错");
+    CHECK_MSG(!pool.peek_bytes(1, 0, 0).ok(), "空区间必须报错");
+
+    // 未载入过的页：peek 会按需载入，新页读出来是全零，且仍然是干净的
+    const Result<std::vector<std::byte>> fresh_page = pool.peek_bytes(77, 0, 4);
+    CHECK_MSG(fresh_page.ok(), "未载入过的页应能按需载入后读到");
+    if (fresh_page.ok()) {
+        CHECK_MSG(get_text(fresh_page.value(), 0, 4) == std::string(4, '\0'),
+                  "从未写过的页应是零页");
+    }
+    CHECK_MSG(pool.dirty_count() == 0, "载入新页做 peek 不得产生脏页");
+}
+
 // B8: 页内容跨重开持久（FilePageStore 槽位布局的端到端 sanity）
 void test_page_content_persisted_across_reopen(const std::string& base) {
     const std::string data_path = base + "/lsn_persist.dat";
@@ -609,6 +660,7 @@ int main() {
          test_page_content_persisted_across_reopen},
         {"corrupt_page_detected", test_corrupt_page_detected},
         {"doublewrite_repair", test_doublewrite_repair},
+        {"peek_bytes_read_only", test_peek_bytes_is_read_only},
     };
     for (const Case& c : cases) {
         std::printf("  %-36s ", c.name);

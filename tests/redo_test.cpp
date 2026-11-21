@@ -616,6 +616,70 @@ void test_undo_global_lsn_order(const std::string& base) {
               "交错 CLR 之后的日志链必须完整");
 }
 
+// R10: 恢复期 Undo 的前置校验 —— loser 与 winner 写同一字节（roadmap 1.4a）
+//
+// 这种交错只在「无锁事务」下出现，而且**不能**靠回滚顺序救：loser 的
+// before-image 记录的是它自己读到的旧值，winner 之后的写与它无干。旧实现
+// 照样把 before-image 写回，已提交数据静默消失。
+//
+//   T1(loser): "XXXX"→"YYYY"（未提交）
+//   T2(winner): "YYYY"→"ZZZZ"（已提交）
+//   崩溃时页上是 ZZZZ
+//
+// 现在 undo() 在写 CLR 前校验「页当前值 == 待回滚记录的 after-image」，
+// 不符即失败：**不写 CLR、不改页**，把「数据错但不报错」变成「明确报错」。
+void test_undo_rejects_winner_clobber(const std::string& base) {
+    const std::string wal_dir = base + "/undo_guard";
+    std::filesystem::remove_all(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    BufferPool pool(std::move(store), BufferPoolOptions{16});
+
+    auto b1 = wal.append(RecordType::BEGIN, 1, kNullLsn, {});
+    CHECK(b1.ok());
+    auto u1 = wal.append(RecordType::UPDATE, 1, b1.value(),
+                         update_body(1, 0, "XXXX", "YYYY"));
+    CHECK(u1.ok());
+    auto b2 = wal.append(RecordType::BEGIN, 2, kNullLsn, {});
+    CHECK(b2.ok());
+    auto u2 = wal.append(RecordType::UPDATE, 2, b2.value(),
+                         update_body(1, 0, "YYYY", "ZZZZ"));
+    CHECK(u2.ok());
+    auto cm2 = wal.append(RecordType::COMMIT, 2, u2.value(), {});
+    CHECK(cm2.ok());
+    CHECK(wal.flush(cm2.value()).ok());
+
+    // 崩溃时页上是 winner 的 ZZZZ（redo 之后的状态）
+    set_text(pool, 1, 0, "ZZZZ", u2.value());
+
+    const AnalysisResult an = analyze(wal, 1, cm2.value() + 1);
+    CHECK_MSG(an.active_txns.size() == 1, "只有事务 1 仍活跃");
+    CHECK_MSG(an.active_txns.count(1) == 1, "事务 1 应在 ATT 中");
+
+    const Lsn lsn_before_undo = wal.next_lsn();
+    const size_t mismatches_before = undo_verify_mismatches();
+    const auto ur = undo(wal, pool, an);
+
+    if (undo_verify_policy() == UndoVerify::kStrict) {
+        CHECK_MSG(!ur.ok(), "loser 的回滚会覆盖 winner，必须显式失败");
+        CHECK_MSG(ur.ok() || ur.error().find("after-image") != std::string::npos,
+                  "错误信息应指明当前值不等于 after-image");
+        CHECK_MSG(get_text(pool, 1, 0, 4) == "ZZZZ",
+                  "被拒绝的回滚不得改页：已提交的 ZZZZ 必须还在");
+        CHECK_MSG(wal.next_lsn() == lsn_before_undo,
+                  "拒绝前不得写 CLR（否则下次 redo 会重放被拒绝的覆盖）");
+        CHECK_MSG(undo_verify_mismatches() == mismatches_before + 1,
+                  "不符计数应 +1");
+    } else {
+        // A/B 取证路径：off 精确复现旧行为（静默销毁已提交数据）。
+        CHECK_MSG(ur.ok(), "WAL_UNDO_VERIFY=off 时应按旧行为放行");
+        CHECK_MSG(get_text(pool, 1, 0, 4) == "XXXX",
+                  "旧行为：winner 的 ZZZZ 被 loser 的 before-image 覆盖");
+    }
+}
+
 void test_redo_rejects_corrupt_body(const std::string& base) {
     const std::string wal_dir = base + "/redo_corrupt";
     std::filesystem::remove_all(wal_dir);
@@ -693,6 +757,7 @@ int main(int argc, char** argv) {
         {"redo_workload_exceeds_capacity",
          test_redo_workload_exceeds_capacity},
         {"undo_global_lsn_order", test_undo_global_lsn_order},
+        {"undo_rejects_winner_clobber", test_undo_rejects_winner_clobber},
         {"redo_rejects_corrupt_body", test_redo_rejects_corrupt_body},
         {"flush_dirty_sync_failure_keeps_dirty",
          test_flush_dirty_sync_failure_keeps_dirty},
