@@ -160,10 +160,15 @@ C++17 相比 C++20 缺少以下特性，方案中需替代：
 - 行锁与死锁避免已实现（见 7.11），但：锁只在进程内（模型本身是单进程，
   目录独占锁阻止第二进程）、**共享→独占升级不支持**、同一事务内多次 update
   必须按 `(page, offset)` 升序。
-- 检查点已实现（§8.1），但**仍是同步的**：`create_checkpoint` 会阻塞调用方
-  直到 `flush_dirty` 完成，无法周期性自动执行。异步化在原理上可行
-  （见 8.1.5），但本轮实现稳定崩溃，已定位到
-  `FlushCoordinator::stop_and_join()`，尚未查清根因。
+- 检查点已实现（§8.1）：底层的 `create_checkpoint` 仍是同步的（会阻塞调用方
+  直到 `flush_dirty` 完成），但**异步 / 周期性检查点已通过 `CheckpointManager`
+  落地**（`checkpoint.h`：`request_checkpoint` 非阻塞触发、`start_periodic`
+  周期执行、`wait_for_idle` 等待、`checkpoints_completed/failed` 计数、
+  worker 内吞异常避免 `std::terminate`）。功能测试
+  `tests/checkpoint_test.cpp::test_async_checkpoint_non_blocking` 覆盖「请求不
+  同步刷页 + 周期多次完成 + stop 后不再新增」，本机全量 `ckpt` 22/22 通过。
+  早期「异步化在 `FlushCoordinator::stop_and_join()` 稳定崩溃」的记录已随
+  `CheckpointManager` 的按需起线程 / 无条件 join 修正而关闭（见 8.1.5）。
 - 四维截断现已全部实现（§8.2 / §8.3 / §8.4）。复制侧有真实的 shipper 消费者；
   **备份侧仍只有水位登记接口，没有真实归档工具**，所以「备份已保有到哪」依然
   需要部署方自己维护。
@@ -267,8 +272,9 @@ C++17 相比 C++20 缺少以下特性，方案中需替代：
 33. **`truncate` 删尾部，`discard_before` 删头部**：方向相反，是两个操作。
    只有 `truncate` 时 WAL 目录只能单调增长（见 8.3）。
 
-尚未保证的：异步检查点、复制/备份侧的截断水位（见 §8.2）、变长更新与
-行级 DELETE（见 7.9.7）。
+尚未保证的：备份侧的真实归档工具（水位登记接口已有，见 §8.2；复制侧水位
+已由 shipper 接入，见 §8.4）、变长更新与行级 DELETE（见 7.9.7）。
+异步 / 周期性检查点已由 `CheckpointManager` 实现并测试覆盖（见 §2.2）。
 
 ---
 
@@ -1934,22 +1940,49 @@ if (locks_ != nullptr) {
 - `Transaction::update` 内的多次调用必须按 `(page, offset)` 升序，否则被拒。
 - 错误信息里区分了 `out-of-order` 与 `conflict`，便于定位。
 
-## 八、检查点与 WAL 截断 `[未实现]`
+## 八、检查点与 WAL 截断 `[部分实现：8.1 检查点已实现，归档工具见 9.2 未实现]`
 
-### 8.1 模糊检查点（设计）
+### 8.1 检查点 `[已实现]`
+
+底层 `create_checkpoint(wal, pool)` 的落盘顺序如下（**不是**下面早期草稿里的
+「BEGIN → 后台刷页 → END」）：先 `append(CHECKPOINT_BEGIN)` → 采集 ATT + DPT →
+`append(CHECKPOINT_END)`（携带两张表）→ `flush(END)` → 最后才刷脏页。
+END 必须先持久化再刷页，否则 redo 起点算错（见 §8.1.1 的顺序推导）。
 
 ```cpp
-Lsn create_checkpoint() {
-    CheckpointData data;
-    data.active_txns = txn_manager_.snapshot_active();
-    data.dirty_pages  = buffer_pool_.snapshot_dirty();
-    data.redo_lsn     = compute_redo_lsn();
-
-    Lsn begin_lsn = wal_->append(build_checkpoint_begin(data));
-    async_flush_dirty_pages(data.dirty_pages);      // 后台刷脏页
-    return wal_->append(build_checkpoint_end(begin_lsn));
+Lsn create_checkpoint(WalEngine& wal, BufferPool& pool) {
+    Lsn begin = wal.append(CHECKPOINT_BEGIN, ...);   // 1
+    auto att  = registry.snapshot_locked();           // 2 采集须晚于 BEGIN
+    auto dpt  = collect_dpt(pool);                    //   刷脏页之前
+    Lsn end   = wal.append(CHECKPOINT_END, att, dpt); // 3
+    wal.flush(end);                                   // 4 END 必须先持久化
+    pool.flush_dirty(wal);                            // 5 最后才刷脏页
+    return begin;
 }
 ```
+
+#### 8.1.5 异步 / 周期性检查点（CheckpointManager）`[已实现]`
+
+`include/wal/checkpoint.h` 的 `CheckpointManager` 在底层同步 `create_checkpoint`
+之上提供异步执行（`src/checkpoint.cpp:305-441`）：
+
+- `request_checkpoint()`：非阻塞触发一次；若已有在进行 / 待办的请求，直接返回
+  错误而不排队（让调用方看得见「检查点太频繁」这类配置错误）。worker 按需起线程，
+  不要求先调 `start_periodic()`。
+- `start_periodic(interval_ms)` / `stop()`：周期执行与停机握手；停机无条件 join，
+  避免 joinable 线程析构触发 `std::terminate`。
+- `wait_for_idle(timeout_ms)`：等待当前 / 待办检查点结束。
+- `checkpoints_completed()` / `checkpoints_failed()` / `last_error()`：可观测性；
+  worker 内吞掉所有异常（含非 std 异常），后台线程绝不让异常逃逸杀掉进程。
+
+**验证**：`tests/checkpoint_test.cpp::test_async_checkpoint_non_blocking` 断言
+「请求不阻塞同步刷页 + 周期模式多次完成 + stop 后不再新增」；本机构建
+（Debug + `ENABLE_FAULT_INJECTOR=ON`）全量 `ckpt` 22/22 通过。早期记录的
+「异步化在 `FlushCoordinator::stop_and_join()` 稳定崩溃、尚未查清根因」已随
+`CheckpointManager` 的按需起线程 / 无条件 join 修正关闭。
+
+> 历史：本小节原为悬空引用（§2.2、§11 表格引用 8.1.5 但章节不存在），
+> 2026-11-21 依据源码与实跑测试补建。
 
 ### 8.2 保留策略与四维截断 `[已实现]`
 
@@ -2386,18 +2419,111 @@ CI 用固定种子 `20240617 120 24`。随机操作覆盖：
 - `read_range` 从 O(段大小) 降到 O(kIndexStride) 条记录（仅当前段）。
 - `open()` 重建段目录从 O(整个 WAL) 降到 O(段数) + O(最后一个段)。
 
-### 11.3 性能指标 `[未实现，且原指标自相矛盾]`
+### 11.3 性能指标与基线 `[已实现]`
 
-原文档指标无法同时成立：
+早期文档给过两条互相矛盾的指标：「并发写入 ≥ 90,000 ops/s」与
+「append + commit p99 ≤ 175 µs」。后者意味着最多约 5,700 次 fsync/s
+（1 / 175µs），与前者差一个数量级——除非「ops」不含 commit。
 
-- 「并发写入 ≥ 90,000 ops/s」
-- 「append + commit p99 ≤ 175 µs」
+现在有了可复跑的基准，这条矛盾有了实测答案：**本引擎每次 commit 都要等
+一次 fsync，提交吞吐的上限就是 fsync 频率**。90,000 txn/s 在单盘上不可能；
+175 µs 的 p99 只有把 fsync 从提交路径里拿掉才谈得上——那等于放弃 commit
+的持久性承诺，与本项目的核心目标直接冲突。旧指标作废。
 
-后者意味着最多约 5,700 次 fsync/s（1 / 175µs），与前者相差一个数量级。
-**在厘清 ops 是否含 commit、是否含 fsync、是否单线程之前，
-这些数字不应用于验收。**
+#### 测量口径
 
-`benchmark_append()` 框架已在文档中给出，但**代码中不存在**。
+- 工具：`bench/`，CMake 目标 `wal_bench`（**不注册进 ctest**）。基准要真实
+  fsync 与真实页文件，跑一遍是分钟级，且结果依赖卷，不适合放进 CI。
+- 负载：等长 8 字节 UPDATE；一个事务 = BEGIN + N×UPDATE + COMMIT。
+  `commit()` 返回即「COMMIT 已持久化」，所以每次提交必然含一次 fsync。
+- 页文件与 WAL 同目录、同一卷；页缓存 256 帧。
+- 吞吐与延迟每配置跑 3 轮取中位数，并打出**极差**（`spread`）——它就是这组
+  数字的分辨力下限：极差 ±31% 时，任何小于 31% 的优化都无法被这组数字证明。
+- 复跑（Linux / Windows Git Bash 均可；`--dir` 建议指向 SSD）：
+
+```bash
+cmake -S . -B build-bench -DENABLE_BENCH=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-bench --target wal_bench
+./build-bench/wal_bench all --txns 3000 --budget 0 --repeat 3 --dir /fast/walbench
+```
+
+#### 基线
+
+环境：Windows / 24 硬件线程 / clang 22.1.0 Release；数据目录在系统 SSD
+（`fsync` 实测 p50 ≈ 1 ms）。
+
+**提交吞吐**（每配置 3 轮 × 3000 事务 = 9000 样本；`p50/p99` 为 commit 延迟）
+
+| 页热度 | 更新/事务 | txn/s | 极差 | 更新/s | p50 | p99 | 页缓存命中 |
+|---|---|---|---|---|---|---|---|
+| hot | 1 | 1207 | ±5% | 1207 | 750 µs | 1400 µs | 99.3% |
+| hot | 4 | 1233 | ±14% | 4933 | 754 µs | 1338 µs | 100% |
+| hot | 16 | 867 | ±31% | 13864 | 1152 µs | 1514 µs | 100% |
+| cold | 1 | 816 | ±6% | 816 | 1120 µs | 1466 µs | 6.1% |
+| cold | 4 | 638 | ±2% | 2553 | 1122 µs | 1525 µs | 6.0% |
+| cold | 16 | 280 | ±37% | 4473 | 1015 µs | 9794 µs | 6.2% |
+
+hot = 32 页（装得进缓存）；cold = 4096 页（远超缓存，脏页逼近容量上限时
+引擎走 update() 内的 flush_dirty 重试路径）。
+
+**commit 延迟分布**（3000 事务/轮 × 3 轮 = 9000 样本，单更新事务）
+
+| p50 | p90 | p99 | max | mean |
+|---|---|---|---|---|
+| 714 µs | 1212 µs | 1401 µs | 1744 µs | 763 µs |
+
+**组提交**（写者页区间互不相交，无锁冲突；单轮）
+
+| 写者数 | txn/s | 相对单写者 |
+|---|---|---|
+| 1 | 1161 | 1.0× |
+| 2 | 1626 | 1.4× |
+| 4 | 3254 | 2.8× |
+
+**恢复**（写完不刷尾页 → 重新 open + `recover()`；3 轮取中位数）
+
+| 组 | 事务 | tail | 检查点间隔 | WAL | open | recover | redo 记录数 |
+|---|---|---|---|---|---|---|---|
+| A | 750 | 375 | 单次 | 0.6 MB | 86 ms | 166 ms | 6000 |
+| A | 3000 | 375 | 单次 | 2.4 MB | 306 ms | 592 ms | 24000 |
+| A | 12000 | 375 | 单次 | 9.6 MB | 1151 ms | 2327 ms | 96000 |
+| B | 3000 | 0 | 单次 | 2.4 MB | 313 ms | 584 ms | 24000 |
+| B | 3000 | 750 | 单次 | 2.4 MB | 317 ms | 621 ms | 24000 |
+| B | 3000 | 3000 | 单次 | 2.4 MB | 320 ms | 727 ms | 24000 |
+| C | 3000 | 0 | 375 | 2.4 MB | 304 ms | 200 ms | 3000 |
+| C | 3000 | 0 | 93 | 2.5 MB | 300 ms | 151 ms | 192 |
+
+tail = 最后一次检查点之后写入的事务数；A 组的变化量是「日志总长」，
+B 组是「单次检查点的位置」，C 组只有「检查点间隔」。
+
+#### 结论
+
+1. **fsync 决定上限**。单更新事务 p50 = 714 µs、p99 = 1401 µs，几乎全是
+   一次 fsync 的代价；把同一二进制放到仓库所在的机械/虚拟盘上，p50 变成
+   55 ms、吞吐 16.7 txn/s（约 78× 慢）。**绝对数字不可跨卷比较**，引用基线
+   必须连同卷一起写。
+2. **组提交有效但只摊销等待**。4 写者 3254 txn/s，是单写者的 2.8×；每个
+   提交自己的 p50 不降反升（723 → 1194 µs），因为一次 fsync 服务的提交数
+   变多、但每个提交都要等这一轮。要继续提高吞吐只能减少 fsync 次数
+   （组提交窗口）或换更快的持久设备，不是优化 append 路径能解决的。
+3. **事务越大越不划算**（hot：1 → 16 更新/事务，txn/s 1207 → 867）。
+   commit 固定成本不变，单事务记录数增加只延长 fsync 前的批内组装时间。
+4. **冷页集代价明显**：4096 页 / 256 帧下命中率 6%，吞吐降到 280–816 txn/s；
+   cold+16 的 p99 飙到 9794 µs，来自脏页逼近容量上限时的 flush_dirty 重试
+   （一次刷全部脏页 + 页文件 fsync）。这是当前页缓存「不可驱逐脏页」的直接
+   体现，也是 2.3 之后值得单独立项的点。
+5. **单次检查点不缩小 redo**。B 组的 redo 记录数恒为 24000（= 全量）：检查点
+   的 DPT 在刷脏页**之前**采集，而 `page_lsn` 不持久化（见 7.8 与
+   `buffer_pool.h` 的 PageTrailer 说明），重启后所有页的 recLSN 仍指向各自
+   最早那一次更新，redo 只能从那里开始。真正有效的是**周期**检查点：间隔
+   375 → redo 3000 条、间隔 93 → redo 192 条。
+6. **恢复里最贵的不是 redo，而是扫描**。A 组 0.6 MB → 9.6 MB：`open()` 86 →
+   1151 ms（重建段目录 + 扫描最后一段），`recover()` 166 → 2327 ms
+   （`find_last_checkpoint` 全程扫描 + Analysis + Redo）。9.6 MB / 2327 ms
+   折合约 4.2 万条记录/s，这是 2.4 并行 redo 与 2.3 I/O 合并的靶子。
+7. **测量分辨力有限**。本机极差 ±2–37%（外部干扰：杀毒扫描、后台 IO）。
+   roadmap 2.2 的验收线是「锁开销 >5% CPU」，用当前基准**测不出来**——要在
+   2.2 上做判断，必须先降噪（空载 + 固定亲和 + 更多轮次）或换更快的卷。
 
 ---
 
@@ -2568,11 +2694,11 @@ data/wal/
 | **P1 事务集成** | `Transaction` 层：先写日志再标脏 | ✅ 已完成（7.10） |
 | **P2 恢复** | 检查点与 ATT/DPT 落盘、跨重启恢复 | ✅ 已完成（8.1） |
 | **P1 事务集成** | 行锁与死锁避免（严格定序 + 严格 2PL） | ✅ 已完成（7.11） |
-| **P2 恢复** | 异步检查点 / fuzzy checkpoint（不阻塞写入） | ✅ 已完成（8.1.5） |
+| **P2 恢复** | 异步 / 周期性检查点（CheckpointManager，不阻塞调用方） | ✅ 已完成（8.1.5） |
 | **P2 性能** | 历史段 LSN 索引（Undo 的随机点查） | ✅ 已完成（7.4） |
 | **P2 生产化** | 指标、告警、基准（需先厘清指标定义） | ⬜ 未开始 |
 | **P2 保留** | 四维截断 + 段回收（discard_before） | ✅ 已完成（8.2 / 8.3） |
-| **P3 扩展** | 归档、复制、CDC、压缩加密、k 路归并 | ⬜ 未开始（复制侧水位需真实 shipper 登记） |
+| **P3 扩展** | 备份归档工具、CDC、压缩加密、k 路归并 | ⬜ 未开始（复制侧 shipper + 水位接入已完成，见 8.4；备份侧仍缺真实归档工具） |
 | **P4 高级** | 并行 Redo、PITR、跨地域复制 | ⬜ 未开始 |
 
 **建议的下一步顺序**：
@@ -2580,14 +2706,12 @@ data/wal/
 恢复链路现已**跨重启闭合**，事务层有行锁保护，历史段点查有稀疏索引。剩下的
 按优先级：
 
-1. **异步检查点**。当前 `create_checkpoint` 会同步 `flush_dirty` 并阻塞
-   调用方，无法周期性自动执行。这是当前最大的功能缺口——检查点不能自动发生，
-   恢复起点就会随日志增长不断变老。
-2. **段回收策略 + 复制/备份侧截断水位**（§8.2）。`truncate()` 只能被动
-   调用，WAL 目录会无限增长；而 `compute_truncate_lsn` 只能算两维。
-3. **厘清性能指标定义**（11.3）。`read_stats()` 已提供了一个可用的读放大
+1. **备份侧真实归档工具与水位上报**（§8.2 / §8.4）。复制侧 shipper + 水位
+   接入与四维截断已完成，`truncate()` 之外已有 `discard_before` 做头部回收；
+   仍缺的是备份侧真实工具去上报「备份已保有到哪」，否则备份水位维度无法闭合。
+2. **厘清性能指标定义**（11.3）。`read_stats()` 已提供了一个可用的读放大
    观测点，可作为该节的起点。
-4. **并行 Redo**（P4）。需先定义页 latch 获取顺序与 redo 期间的写入准入。
+3. **并行 Redo**（P4）。需先定义页 latch 获取顺序与 redo 期间的写入准入。
 
 ---
 
@@ -2603,6 +2727,9 @@ data/wal/
 - **影子页缓存**：`FAULT_INJECTOR` 构建下，`io::pwrite` 只把数据放进按路径
   键控的写序队列；`io::fsync` 才把队列真正写进文件并刷盘；`io::pread` /
   `io::file_size` 读「磁盘 + 影子」合并视图（等价 OS 页缓存的读己之写）。
+  **WAL 记录写必须走 `io::pwrite`**：`SegmentManager::append` 曾用
+  `::lseek + ::write` 绕过模型，导致记录写完全不进影子、断电也不丢，
+  这一缺陷已于 torn 注入落地时修正（详见 §12.4 末段）。
 - **断电**：模拟事件（pwrite / fsync / truncate 全局计数）到达预设编号时
   子进程 `_exit(70)`——影子丢弃，未 fsync 的数据全部丢失。扩展方向的
   truncate 同样走影子（ftruncate 的长度变更在 fsync 前不断电安全——这个
@@ -2627,15 +2754,57 @@ data/wal/
 5. 断电落在初始检查点持久化之前时恢复显式拒绝（L10 设计内行为，此时
    意图日志必无 C 记录——WAL 连续前缀持久化的推论）。
 
-实测（Debug，2026-11-13）：两轮共 **251 个断电点全部通过**，零已提交数据
-丢失、零泄漏、零恢复失败。
+实测（Release，2026-11-21，故障注入 ON）：**208 个断电点全部通过**，
+零已提交数据丢失、零泄漏、零恢复失败。（先前记录的 251 点是 WAL 记录写
+尚未接入模拟层时的数字——那时记录写不进影子、断电也不会丢，事件构成与
+现在不同，不可与 208 直接比较。）
 
 ### 12.3 模型边界（解读结论必须知道）
 
 - 元数据操作（rename / unlink / 目录项）在模型中**立即持久**——本验证
   证明不了目录项持久性（Windows 无 dir fsync 等价原语，见 wal_io.h 的
   平台语义说明）；
-- 无 torn write：一次写要么全在影子、要么不落盘；页级撕裂由 PageTrailer
-  CRC 防御（损坏显式报错），段尾撕裂由段管理器 torn-tail 逻辑防御；
+- 默认模型**无 torn write**：一次写要么全在影子、要么不落盘；页级撕裂由
+  PageTrailer CRC 防御（损坏显式报错），段尾撕裂由段管理器 torn-tail 逻辑
+  防御。撕裂本身由 §12.4 的独立模式注入，两者互补——本节的结论只对
+  「整条写丢失」成立；
 - 组提交批处理时序非确定，断电点分布每次运行不同——多轮运行可扩大覆盖；
-- 更强的验证（torn write 注入、元数据丢失注入、真实断电）留作后续加固。
+- 元数据丢失注入与真实断电报告仍未覆盖（roadmap 1.2 / 1.5）。
+
+### 12.4 torn-write 注入 `[已实现]`
+
+`tests/torn_test.cpp`，与 `powercut_test.cpp` 共用 `tests/powercut_common.h`
+（同一份工作负载与核验骨架，只在故障模型与判据宽严上分叉——否则两边结论
+无法互相参照）。
+
+**模型**：`power_sim_enable_torn(crash_at, seed, fixed_prefix)`。断电瞬间，
+该文件未 fsync 写队列里**前面的写完整落盘、最后一条按前缀落盘**，磁盘上
+留下「连续前缀 + 半条尾」。这与真实文件系统按页批量回写后的形态一致：
+前面的数据刷完了，正在传的那条被截断。
+
+前缀长度取 `[1, n-1]`——取 0 退化成「全丢」（= powercut 已有语义），取 n
+退化成「全在」，两者都不构成撕裂。默认由 `(seed, 事件号)` 决定，同 seed
+完全可复现；`fixed_prefix` 可钉死长度做边界扫描（落在记录头 48 字节、页
+尾块 4096 的接缝上最容易骗过校验）。
+
+**判据**：允许显式失败（页 / 段 / 清单校验失败后引擎报错拒绝恢复），
+**绝不允静默损坏**（恢复成功却读出半新半旧的值、已提交数据变回旧值、
+未提交标记 AAAA 留在盘上）。撕裂注入要抓的正是后者——显式失败已被
+powercut 覆盖，静默损坏没有。
+
+**结果**（2026-11-21）：**389 个断电点通过**，`recover ok 304`、
+`no-ckpt 51`、显式损坏 34（**全部来自页撕裂，WAL 记录 0**）。即：
+torn-tail 截断在每一条被撕裂的记录上都正确工作，截断点之前的提交全部
+保留；34 次拒绝恢复都是页槽位 CRC 坏掉后的显式报错。
+
+**页撕裂为什么不能恢复**：redo 是物理部分覆盖（offset + bytes），必须先
+读旧页再改。页槽位 CRC 坏掉后 `fetch_page` 报
+`page N is corrupt: trailer checksum mismatch`，重做无法进行。这是当前
+架构的已知限制，闭合力案是页级冗余（doublewrite，roadmap 1.3）——torn
+注入把它的优先级顶上来了。
+
+**顺带修掉的真缺陷**：`SegmentManager::append` 曾用 `::lseek + ::write`
+写 WAL 记录，**绕过了 `wal::io`**。模拟层因此看不到任何记录写（`.wal`
+在事件轨迹里只有 2 次 pwrite，都是段头），断电时这些记录因为已进 OS 页
+缓存而不会丢——powercut 实际只验证了「进程被杀」。改为 `io::pwrite` 后
+事件数 115 → 208，断电语义才真正收紧（未 fsync 的记录会丢）。
