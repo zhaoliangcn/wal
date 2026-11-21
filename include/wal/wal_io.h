@@ -157,12 +157,24 @@ inline uint64_t file_size_raw(int fd) {
 // fsync 才是持久点。pread / file_size 读的是「磁盘 + 影子」的合并视图
 // （等价于 OS 页缓存的读己之写）。
 //
+// ## torn write 模式（`power_sim_enable_torn`，对应 roadmap 1.1）
+//
+// 默认模式**没有撕裂**：一次写要么完整留在影子、要么完全不落盘。真实断电
+// 会把一次写在任意字节处截断，磁盘上留下「前半截新数据 + 后半截旧数据」。
+// torn 模式在断电瞬间把**在途写的前缀**真正落盘（其余字节保持磁盘原内容）：
+//   · 断电事件是 pwrite  → 撕裂该次写本身；
+//   · 断电事件是 fsync   → 撕裂该文件影子队列里最后一条（正在刷的那条），
+//                          队列中更早的写仍然全丢（主语义不变）。
+// 前缀长度取 [1, n-1]：取 0 退化成「全丢」、取 n 退化成「全在」，都不是
+// 撕裂。默认由 (seed, 事件号) 决定 —— 同一 seed 完全可复现；也可用
+// `fixed_prefix` 钉死某个长度做边界扫描。
+//
 // **模型偏差（有意为之，解读测试结论时必须知道）**：
 //   · 元数据操作立即持久：rename / unlink / truncate / 目录项变更不丢失
 //     （现实中 POSIX 需 fsync_dir、Windows 无等价原语——引擎已实现
 //     fsync_dir 调用链，但本模型证明不了目录项持久性，只验证数据一致性）；
-//   · 无 torn write：一次写要么完整留在影子、要么完全不落盘（页级撕裂由
-//     PageTrailer CRC 单独防御，torn segment tail 由段管理器单独防御）；
+//   · 默认无 torn write（页级撕裂由 PageTrailer CRC 单独防御，torn segment
+//     tail 由段管理器单独防御）；torn 模式才注入，两者互补而非替代；
 //   · 绕过 wal::io 的写入（std:: 流、测试自管的 CRT 句柄）不经过模型；
 //   · close 不丢影子：真实 OS 的未刷页缓存在 fd 关闭后仍然存在，直到断电。
 // ===========================================================================
@@ -187,6 +199,11 @@ struct State {
     bool trace{false};
     uint64_t crash_at{0};   // 0 = 只记账不断电
     uint64_t counter{0};
+    // torn write 注入（见文件头的「torn write 模式」）。fixed_prefix 为 0
+    // 表示前缀长度由 (torn_seed, 事件号) 决定，否则钉死为该值。
+    bool torn{false};
+    uint64_t torn_seed{1};
+    size_t torn_fixed{0};
     std::map<int, std::string> fd_path;                    // fd → 打开路径
     std::map<std::string, std::vector<Run>> pend;          // 路径 → 未 fsync 写序
     // 路径 → 未 fsync 的「向扩展方向 truncate」。真实文件系统上 ftruncate
@@ -199,6 +216,50 @@ struct State {
     bool tick() {
         ++counter;
         return crash_at != 0 && counter == crash_at;
+    }
+    // 撕裂前缀：范围 [1, n-1]，绝不取 0 或 n —— 那两种分别退化成「全丢」
+    // 与「全在」，不构成撕裂。fixed_prefix 越界时夹到 n-1。
+    size_t torn_prefix_len(size_t n) const {
+        if (n < 2) return 0;
+        if (torn_fixed != 0) return torn_fixed >= n ? (n - 1) : torn_fixed;
+        // splitmix64：与 counter 混合，使相邻断电点覆盖不同的前缀长度。
+        uint64_t x = torn_seed + counter * 0x9E3779B97F4A7C15ull;
+        x ^= x >> 30;
+        x *= 0xBF58476D1CE4E5B9ull;
+        x ^= x >> 27;
+        x *= 0x94D049BB133111EBull;
+        x ^= x >> 31;
+        return 1 + static_cast<size_t>(x % static_cast<uint64_t>(n - 1));
+    }
+    // 把一次写按前缀**真正落盘**（断电瞬间的硬件行为）。不写后缀：磁盘上
+    // 那部分保持原内容，于是出现「半新半旧」。pwrite_raw 不回环进 hook。
+    void torn_write(int fd, const unsigned char* data, size_t n, uint64_t off) {
+        const size_t k = torn_prefix_len(n);
+        if (k == 0) return;
+        if (trace) {
+            std::fprintf(stderr, "  TORN k=%zu of n=%zu @%llu\n", k, n,
+                         static_cast<unsigned long long>(off));
+        }
+        pwrite_raw(fd, data, k, off);
+    }
+    // torn 断电时的落盘：该路径未 fsync 队列里**前面**的写完整落盘，最后
+    // 一条（正在刷/正在拷的那条）撕裂。
+    //
+    // 为什么前面的要落盘：真实文件系统按页批量回写，同一 fsync 周期的写
+    // 在页缓存里是连续的，断电后表现为「连续前缀 + 半条尾」。若像丢弃整队
+    // 那样只落半条尾，磁盘上会留下「段头 + 零区 + 半条记录」的中间洞——
+    // 那是另一种故障（文件长度先持久、数据后落盘），由 powercut 的分支
+    // 覆盖，不该混进来搅乱对 torn-tail 的判定。
+    void torn_flush_queue(int fd, const std::string& path) {
+        const auto rit = pend.find(path);
+        if (rit == pend.end() || rit->second.empty()) return;
+        std::vector<Run>& runs = rit->second;
+        for (size_t i = 0; i + 1 < runs.size(); ++i) {
+            pwrite_raw(fd, runs[i].data.data(), runs[i].data.size(),
+                       runs[i].off);
+        }
+        const Run& last = runs.back();
+        torn_write(fd, last.data.data(), last.data.size(), last.off);
     }
     void trace_ev(const char* kind, const std::string& path, uint64_t off,
                   size_t n, const unsigned char* data = nullptr) {
@@ -226,14 +287,9 @@ inline State& state() {
 
 }  // namespace powersim
 
-// 启用断电模拟。crash_at_event：第 N 个模拟事件触发断电；0 = 只记账不断电
-// （用于统计一次工作负载的模拟事件总数）。必须在打开引擎**之前**调用。
-inline void power_sim_enable(uint64_t crash_at_event) {
-    auto& s = powersim::state();
-    std::lock_guard<std::mutex> lk(s.mu);
-    s.active = true;
-    s.crash_at = crash_at_event;
-    s.counter = 0;
+namespace powersim {
+
+inline void read_trace_env(State& s) {
 #ifdef _WIN32
     char buf[8];
     size_t sz = 0;
@@ -243,6 +299,43 @@ inline void power_sim_enable(uint64_t crash_at_event) {
 #else
     if (std::getenv("WAL_POWER_TRACE") != nullptr) s.trace = true;
 #endif
+}
+
+}  // namespace powersim
+
+// 启用断电模拟。crash_at_event：第 N 个模拟事件触发断电；0 = 只记账不断电
+// （用于统计一次工作负载的模拟事件总数）。必须在打开引擎**之前**调用。
+inline void power_sim_enable(uint64_t crash_at_event) {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.active = true;
+    s.crash_at = crash_at_event;
+    s.counter = 0;
+    s.torn = false;           // 默认无撕裂，行为与本函数引入时完全一致
+    s.torn_seed = 1;
+    s.torn_fixed = 0;
+    powersim::read_trace_env(s);
+}
+
+// 启用断电模拟 + torn write 注入。seed 决定随机前缀（同 seed 可复现）；
+// fixed_prefix > 0 时改用钉死的前缀长度（边界扫描用），0 = 随机。
+inline void power_sim_enable_torn(uint64_t crash_at_event, uint64_t seed,
+                                  size_t fixed_prefix = 0) {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.active = true;
+    s.crash_at = crash_at_event;
+    s.counter = 0;
+    s.torn = true;
+    s.torn_seed = (seed == 0) ? 1 : seed;
+    s.torn_fixed = fixed_prefix;
+    powersim::read_trace_env(s);
+}
+
+inline bool power_sim_torn_enabled() {
+    auto& s = powersim::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.torn;
 }
 
 inline bool power_sim_active() {
@@ -287,7 +380,17 @@ inline ssize_t hook_pwrite(int fd, const void* buf, size_t n, uint64_t off) {
     const unsigned char* b = static_cast<const unsigned char*>(buf);
     s.pend[pit->second].push_back(
         Run{off, std::vector<unsigned char>(b, b + n)});
-    if (s.tick()) { s.trace_ev("PWRITE", pit->second, off, n, b); crash(); }
+    if (s.tick()) {
+        // 断电瞬间正在拷贝这次写：torn 模式把这一批（含当前写）按序落盘，
+        // 当前这条被截断 —— 磁盘上是「连续前缀 + 半条尾」。
+        if (s.torn) {
+            s.torn_flush_queue(fd, pit->second);
+            s.trace_ev("PWRITE_TORN", pit->second, off, n, b);
+        } else {
+            s.trace_ev("PWRITE", pit->second, off, n, b);
+        }
+        crash();
+    }
     s.trace_ev("PWRITE", pit->second, off, n, b);
     return static_cast<ssize_t>(n);
 }
@@ -338,7 +441,23 @@ inline int hook_fsync(int fd) {
     {
         std::lock_guard<std::mutex> lk(s.mu);
         if (!s.active) return -2;
-        if (s.tick()) crash();   // 断电在 fsync 生效前：影子丢弃 = 数据全丢
+        if (s.tick()) {
+            // 断电在 fsync 生效前。torn 模式模拟「刷到一半」：队列里前面的
+            // 写完整落盘，最后一条（正在刷的那条）撕裂。
+            if (s.torn) {
+                const auto pit = s.fd_path.find(fd);
+                if (pit != s.fd_path.end()) {
+                    const auto rit = s.pend.find(pit->second);
+                    if (rit != s.pend.end() && !rit->second.empty()) {
+                        s.trace_ev("FSYNC_TORN", pit->second,
+                                   rit->second.back().off,
+                                   rit->second.back().data.size());
+                    }
+                    s.torn_flush_queue(fd, pit->second);
+                }
+            }
+            crash();
+        }
         s.trace_ev("FSYNC", s.fd_path.count(fd) ? s.fd_path[fd] : "?", 0, 0);
         const auto pit = s.fd_path.find(fd);
         if (pit != s.fd_path.end()) {

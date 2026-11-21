@@ -90,6 +90,11 @@ target_link_libraries(wal_fault_test PRIVATE wal)
 add_executable(wal_powercut_test tests/powercut_test.cpp)
 target_link_libraries(wal_powercut_test PRIVATE wal)
 
+# torn-write 注入（断电瞬间把在途写按前缀落盘）。与 powercut 共用
+# tests/powercut_common.h 的工作负载，只在故障模型与判据宽严上分叉。
+add_executable(wal_torn_test tests/torn_test.cpp)
+target_link_libraries(wal_torn_test PRIVATE wal)
+
 # ARIES Analysis 阶段测试
 add_executable(wal_analysis_test tests/analysis_test.cpp)
 target_link_libraries(wal_analysis_test PRIVATE wal)
@@ -160,6 +165,7 @@ add_test(NAME smoke    COMMAND wal_smoke)
 add_test(NAME recovery COMMAND wal_recovery_test)
 add_test(NAME fault    COMMAND wal_fault_test)
 add_test(NAME powercut COMMAND wal_powercut_test powercut_data)
+add_test(NAME torn     COMMAND wal_torn_test torn_data)
 add_test(NAME analysis   COMMAND wal_analysis_test)
 add_test(NAME bufferpool COMMAND wal_buffer_pool_test)
 add_test(NAME redo     COMMAND wal_redo_test)
@@ -184,6 +190,7 @@ if(ENABLE_ASAN AND MSVC)
     if(_asan_dlls)
         set(_wal_test_targets
             wal_smoke wal_recovery_test wal_fault_test wal_powercut_test
+            wal_torn_test
             wal_analysis_test wal_buffer_pool_test wal_redo_test
             wal_txn_test wal_ckpt_test wal_lock_test wal_segindex_test
             wal_bgthread_test wal_cvworker_probe wal_retention_test
