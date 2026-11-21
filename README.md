@@ -15,7 +15,7 @@
 |------|------|
 | 写入路径 | `append` → stripe 无锁 ring → 只写连续前缀 → 组提交 `fsync`；`flush(lsn)` 返回 OK 是持久点 |
 | 段管理 | 按字节容量滚动、段目录清单、稀疏 LSN 索引、torn-tail 截断、跨段 `truncate` / `discard_before` |
-| 恢复 | ARIES Analysis（ATT + 链校验）、Redo / Undo（CLR、DPT 接入）；链断裂时拒绝恢复 |
+| 恢复 | ARIES Analysis（ATT + 链校验）、Redo / Undo（CLR、DPT 接入）；链断裂时拒绝恢复；Undo 前校验「页当前值 == 待回滚记录的 after-image」，无锁事务误用（回滚会覆盖已提交值）在写 CLR 之前被拒 |
 | 事务与页 | `Transaction`（先日志后页、commit 持久化、abort/CLR）、`BufferPool`（WAL-before-page、recLSN）、`LockManager`（严格 2PL） |
 | 检查点与保留 | ATT/DPT 落盘、四维截断、复制消费者 shipper；备份侧只有水位登记接口 |
 | 验证 | 18 个 ctest 目标；故障注入；两进程逐事件断电模拟，三种注入模式（内容丢失 294 点 / 内容撕裂 473 点·显式损坏 0·staging 修复 633 页 / 目录项丢失 369 点）；doublewrite 页级自愈（写入放大 2.005×）；Windows/Linux CI 矩阵 |

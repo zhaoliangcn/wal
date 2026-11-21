@@ -6,6 +6,19 @@
 
 ## 〇、变更记录
 
+### 2026-11-21 Undo 前置校验：无锁误用的结构化防御（roadmap 1.4a）
+
+- **新增 `undo_change`（校验 → 写 CLR → 应用 before-image）**：应用前核对
+  「页当前值 == 待回滚记录的 after-image」，不符即显式失败（§7.9.8）。
+  运行时 `abort` 与恢复期 Undo 共用这一个入口，顺序不变量写死在里面——
+  校验若晚于写 CLR，被拒绝的那条 CLR 会在下次 redo 里被无条件重放。
+- **判据是 after-image，不是 before-image**：同一事务两次改同一段
+  （`X→Y→Z`）时拿 before-image 做判据会把正确的回滚判成损坏。
+- **`WAL_UNDO_VERIFY=strict|warn|off`**（默认 strict）。`off` 精确复现旧行为，
+  用于 A/B 取证——两个新用例在 off 下断言「旧行为确实静默覆盖了已提交值」。
+- **`BufferPool::peek_bytes`**：只读快照，不标脏、不改 `page_lsn`。
+- roadmap 1.4b（区间重叠告警）**不做**，理由留档（§7.9.8 末段）。
+
 ### 2026-11-21 页文件格式 v3：doublewrite（roadmap 1.3）
 
 - **页文件布局升为 v3（不兼容变更）**：新增 4 KB 头部（声明几何 + CRC）、
@@ -1449,7 +1462,7 @@ Result<Lsn> page_lsn(PageId id) const;
 
 ### 7.9 ARIES Redo / Undo `[部分实现]`
 
-`include/wal/redo.h`、`src/redo.cpp`，测试 `tests/redo_test.cpp`（11 个用例）。
+`include/wal/redo.h`、`src/redo.cpp`，测试 `tests/redo_test.cpp`（14 个用例）。
 数据类记录的 body 格式见 `include/wal/data_record.h`：**同时记录
 before-image 与 after-image**——只有新值的日志无法 Undo。
 
@@ -1544,6 +1557,84 @@ memcpy 的半成品——WAL-before-page 形式上成立，落盘的仍是撕裂
 - 行级 DELETE 语义未定义：after-image 为空时本实现不截断页内容。
 - 并行 Redo：按 `page_id` 分片，但必须定义页 latch 获取顺序以防死锁，
   并说明 redo 期间是否允许新事务写入（会破坏 truncate 前提）。
+#### 7.9.8 Undo 前置校验：把无锁误用变成可检测的失败 `[已实现]`
+
+`include/wal/redo.h`（`undo_change` / `UndoVerify`）、`src/redo.cpp`，
+`BufferPool::peek_bytes`（`src/buffer_pool.cpp`），roadmap 1.4a。
+
+**动机**：M7 之后「无锁事务与已提交事务写同一字节」只剩文档约束（§7.9 开头、
+`transaction.h`）。施工 powercut 工作负载时真的踩过一次——测试写死了陈旧的
+`old_value`，回滚把同页早前已提交的值盖掉，靠旁路意图日志的断言才抓到。
+生产调用方犯同样的错时没有任何断言，结果是**不报错但数据错**。
+
+**判据：页当前值必须等于待回滚记录的 after-image。**
+
+待回滚的记录把 `[off, off+len)` 从 `old` 改成 `new`。按全局 LSN 降序回滚，
+它之后**没有任何未回滚的写**碰过这段字节，所以页上此刻必须还是 `new`。
+不等 → 有别人在这段上写过（loser 与 winner 交错，或日志里的 before-image
+本身就是陈旧读）→ 继续写 `old` 就是覆盖不属于该事务的值。
+
+⚠️ 判据**不是**「当前值 == before-image」。同一事务两次改同一段
+（`X→Y` 在 lsn 10、`Y→Z` 在 lsn 12）时，降序回滚 lsn 12 之前页上是 `Z`，
+而它的 before-image 是 `Y`——拿 before-image 做判据会把完全正确的回滚判成
+损坏（假阳性）。这一个反例就足以否掉 roadmap 1.4 里「校验当前值 == before-image」
+的表述，实现按 after-image 走。
+
+**顺序不变量：校验必须在写 CLR 之前。**
+
+先写 CLR 再校验，被拒绝的那条 CLR 会永久留在日志里；下一次恢复的 redo
+会**无条件**重放它（redo 假定日志是历史事实，不做这种校验），于是被这次
+拒绝的覆盖换个时间点补上了——「报了错却照样损坏」。所以 `undo_change`
+把三步收进一个函数，顺序写死：
+
+```
+1. 校验（peek_bytes 只读快照，不标脏）   ← 不符则中止，不写 CLR、不改页
+2. 写 CLR
+3. 应用 before-image（page_lsn = CLR 的 LSN，WAL-before-page 自动成立）
+```
+
+**边界**（都是显式记录的，不是遗漏）：
+
+| 情形 | 行为 |
+|---|---|
+| after-image 为空（DELETE 形态） | 没有「应该还在」的值可比 → 跳过校验，按旧行为应用 |
+| before-image 为空（INSERT 形态） | undo 本身是 no-op，`apply_change` 早退 |
+| 页载入失败（撕裂页） | 直接报错，不当成「值不符」；撕裂由 §12.6 的 doublewrite 处理 |
+
+**策略开关**：`WAL_UNDO_VERIFY=strict|warn|off`，默认 `strict`。
+
+- `strict`：不符即报错，调用方得到 `abort: undo failed: ...` / `recover` 失败。
+- `warn`：打到 stderr 后继续。**不是受支持的配置**，只为取证/迁移期观察——
+  它明确放行已知的数据损坏。
+- `off`：精确复现旧行为，用于 A/B 取证与性能基线。
+
+**检测 ≠ 修复。** 交错一旦发生，没有自动还原的路径：正确值在 winner 的日志
+里，但 loser 的回滚无权替 winner 决定最终值。因此严格模式下「锁被误用的库」
+会**拒绝继续回滚**（运行时 abort 失败、恢复期 `recover` 失败），这与 1.3 之前
+页撕裂的处理一致——宁可打不开，也不静默损坏。区别在于页撕裂有 doublewrite
+这份副本可依，这里没有。
+
+**结果**（2026-11-21，Release，故障注入 ON）：
+
+| 用例 | 断言 |
+|---|---|
+| `redo_test` / `undo_rejects_winner_clobber` | loser `XXXX→YYYY`、winner `YYYY→ZZZZ` 已提交、崩溃时页上是 `ZZZZ` → `undo()` 失败且 `next_lsn` 不变（没写 CLR）、页仍是 `ZZZZ`、不符计数 +1 |
+| `txn_test` / `abort_rejects_clobber_of_committed` | 运行时 abort 路径同上；额外断言 `TxnRunState::kRunning`（失败后事务不终结，交给恢复期或重开引擎裁决） |
+| `buffer_pool_test` / `peek_bytes_read_only` | `peek_bytes` 不标脏、不改 `page_lsn`、未载入页按需载入后仍是干净页；跨页尾与空区间显式报错 |
+| A/B：`WAL_UNDO_VERIFY=off` | 两个用例都改为断言**旧行为确实发生**：页被覆盖成 `XXXX` / `AAAA`，`abort()` 返回成功。这条 A/B 是「修复真的改变了结果」的证据 |
+
+**为什么没有做 1.4b（区间重叠告警）**：它需要一份全局的
+`txn_id → (page, offset, len)` 区间表，每次 `update()` 都要在热点路径上
+登记并与其他活跃事务比对（加锁或加内存），而它能给出的只是「可能冲突」——
+同一页不同区间、同区间顺序写都会误报。恢复期仍然只能靠本节的校验，
+所以 b 不是 a 的替代品。当前判定：不做，理由留档；若将来出现真实的并发
+无锁使用场景再评估。
+
+**顺带固化 1.4c**：powercut 工作负载每轮都读页面**当前值**做 `old_value`
+（那次踩坑后改的）。加上本节的校验后，这个工作负载退化成写死初始值时会
+在 `abort()` 处直接失败，而不是静默损坏——比「固化一个负向用例」更强：
+引擎自己会报，不依赖某个测试记得断言。
+
 #### 7.9.1 恢复与写入必须互斥 `[已实现]`
 
 `recover()` 在 `end = wal.next_lsn()` 处判定「崩溃瞬间仍活跃的事务」，据此沿它们
@@ -1613,7 +1704,7 @@ Undo 自己要写 CLR 与 ABORT —— 守卫若把恢复自己的日志也挡�
 ### 7.10 事务层 `[已实现]`
 
 `include/wal/transaction.h`、`src/transaction.cpp`，测试
-`tests/transaction_test.cpp`（12 个用例）。
+`tests/transaction_test.cpp`（13 个用例）。
 
 #### 7.10.1 顺序保证：调用方没有别的路径
 
@@ -2248,9 +2339,9 @@ ctest --test-dir build -C Release --output-on-failure
 | `wal_recovery_test` | 16 个用例，逐个计时输出 |
 | `wal_fault_test` | 8 个崩溃点注入（写路径 5 + 段滚动 3） |
 | `wal_analysis_test` | ARIES Analysis 的 8 个用例（含种子与已结束事务） |
-| `wal_buffer_pool_test` | 页缓存 11 个用例（WAL-before-page / recLSN / sync / 驱逐 / 撕裂检测 / doublewrite 定点修复） |
-| `wal_redo_test` | ARIES Redo/Undo 的 11 个用例（CLR 语义 / 幂等 / DPT 接入） |
-| `wal_txn_test` | 事务层的 12 个用例（顺序保证 / commit 持久化 / abort 回滚 / 事务表） |
+| `wal_buffer_pool_test` | 页缓存 12 个用例（WAL-before-page / recLSN / sync / 驱逐 / 撕裂检测 / doublewrite 定点修复 / peek 只读） |
+| `wal_redo_test` | ARIES Redo/Undo 的 14 个用例（CLR 语义 / 幂等 / DPT 接入 / 全局降序 / Undo 前置校验） |
+| `wal_txn_test` | 事务层的 13 个用例（顺序保证 / commit 持久化 / abort 回滚 / 事务表 / 无锁误用拒绝） |
 | `wal_ckpt_test` | 检查点的 17 个用例（顺序 / 跨重启恢复 / 损坏处理 / ATT / 异步 / 并发） |
 | `wal_retention_test` | 保留策略 10 个用例（水位 / 守卫 / 回收 / 回收后恢复） |
 | `wal_shipper_test` | 复制消费者 4 个用例（只发已持久化 / 拒绝即停 / 重启续传 / 解开回收阻塞） |
@@ -2334,7 +2425,7 @@ C16 的设计要点：约 1/4 的事务被**故意泄漏**（`new` 之后不 del
 
 第 9 项经变异测试确认：去掉 `if (finished()) continue;` 后该用例失败 2 项。
 
-`tests/buffer_pool_test.cpp`（8 个用例）：
+`tests/buffer_pool_test.cpp`（12 个用例）：
 
 1. `test_basic_with_wal` — 基本读写、刷盘、recLSN 上报后清空
 2. **`test_wal_before_page`** — 写页**那一刻**的 `durable_lsn` 必须 ≥ `page_lsn`
@@ -2348,6 +2439,12 @@ C16 的设计要点：约 1/4 的事务被**故意泄漏**（`new` 之后不 del
 7. `test_unopened_engine_accessors` — 未 `open()` 的引擎上所有公开访问器
    不得崩溃
 8. `test_new_page_read` — 读取超出文件末尾的页返回零页而非错误
+9. `test_page_content_persisted_across_reopen` — 页内容与槽位布局跨重开一致
+10. `test_corrupt_page_detected` — 原位槽字节被改坏后 `read` 显式报错
+11. `test_doublewrite_repair` — 打开时用 staging 镜像修好撕裂页，且抹掉整个
+    staging 区后原位页仍自足（§12.6）
+12. `test_peek_bytes_is_read_only` — `peek_bytes` 不标脏、不改 `page_lsn`、
+    未载入页按需载入后仍干净；跨页尾与空区间显式报错（§7.9.8 的地基）
 
 第 2、3 项经变异测试确认（禁用 `flush_dirty` 里的 WAL flush 后共 5 处断言
 失败）。**这里有个关键的测试设计教训**：只在 `flush_dirty` 返回后查
@@ -2656,6 +2753,12 @@ data/wal/
   目录快照后释放锁做 I/O，其间写线程可能滚动段。快照中的段号仍会
   被读取（文件存在），但新段的记录不在快照里。当前靠「快照缺失的段
   不会产生错误结果」保证语义宽松，若将来要求强一致需重新审视。
+- **无锁事务的区间冲突：只能检测，不能修复**：`Transaction` 不传
+  `LockManager` 时，loser 的 before-image 与 winner 的已提交值交错没有
+  任何自动还原路径——正确值在 winner 的日志里，但 loser 的回滚无权替
+  winner 决定最终值。§7.9.8 的 Undo 前置校验把它从「静默损坏」变成显式
+  失败（`WAL_UNDO_VERIFY=strict` 下 abort / `recover` 报错），代价是这类
+  库打不开。适用范围不变：无锁模式仅供单线程 / 区间不相交场景。
 
 ### 13.3 有意偏离
 

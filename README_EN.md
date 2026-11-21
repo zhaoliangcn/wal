@@ -15,7 +15,7 @@ A C++17 WAL (Write-Ahead Log) engine design-validation implementation centered o
 |------|--------|
 | Write path | `append` -> striped lock-free ring -> contiguous-prefix write -> group-commit `fsync`; `flush(lsn)` returning OK is the durability point |
 | Segment management | Byte-capacity rollover, segment directory manifest, sparse LSN index, torn-tail truncation, cross-segment `truncate` / `discard_before` |
-| Recovery | ARIES Analysis (ATT + chain validation), Redo / Undo (CLR, DPT integration); recovery is refused on broken chains |
+| Recovery | ARIES Analysis (ATT + chain validation), Redo / Undo (CLR, DPT integration); recovery is refused on broken chains; every undo verifies that the page still holds the record's after-image, so a lock-free misuse that would clobber a committed value is refused before its CLR is written |
 | Transactions and pages | `Transaction` (log-before-page, durable commit, abort/CLR), `BufferPool` (WAL-before-page, recLSN), `LockManager` (strict 2PL) |
 | Checkpoint and retention | ATT/DPT persistence, four-dimensional truncation, replication consumer shipper; the backup side has a watermark registration interface only |
 | Validation | 18 ctest targets; fault injection; two-process per-event power-cut simulation with three injection modes (294 lost-write / 473 torn-write points with 0 explicit corruption and 633 pages repaired from staging / 369 metadata-loss cut points); doublewrite page self-healing (2.005x write amplification); Windows/Linux CI matrix |
