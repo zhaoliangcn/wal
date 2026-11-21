@@ -669,15 +669,32 @@ Result<FlushResult> BufferPool::flush_dirty(WalEngine& wal) {
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         std::vector<PageId> ids;
         Lsn needed_wal = kNullLsn;
-
+        // 页的 page_lsn 若越过 WAL 末尾，则「WAL 刷到该位置」永远不会成立：
+        // wait_durable 会一直等一个不再追加的位置——**挂起**，而不是报错。
+        // 这种页只可能来自人工构造（真实路径的 page_lsn 一律是已追加记录的
+        // LSN，必然 < next_lsn）。显式拒绝，绝不把用法错误伪装成卡住。
+        std::string beyond;
         {
+            const Lsn wal_end = wal.next_lsn();
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto& kv : pages_) {
                 Page& p = *kv.second;
                 if (!p.dirty) continue;
+                if (beyond.empty() && p.page_lsn >= wal_end &&
+                    p.page_lsn != kNullLsn) {
+                    beyond = "page " + std::to_string(p.id) +
+                             " has page_lsn " + std::to_string(p.page_lsn) +
+                             " beyond WAL end " + std::to_string(wal_end) +
+                             "; WAL-before-page can never be satisfied";
+                }
                 needed_wal = std::max(needed_wal, p.page_lsn);
                 ids.push_back(p.id);
             }
+        }
+        if (!beyond.empty()) {
+            return Result<FlushResult>::Err(
+                "flush_dirty: " + beyond +
+                " (page_lsn must come from an appended record)");
         }
         if (ids.empty()) return Result<FlushResult>::Ok(std::move(result));
 
