@@ -2,12 +2,32 @@
 #include "wal/checkpoint.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <shared_mutex>
 
 namespace wal {
 
 namespace {
+
+// 检查点分段耗时诊断（WAL_DIAG_CKPT=1）。
+//
+// 为什么需要它：长稳压测里「检查点变慢」有四种完全不同的病因，从外面只看
+// 总耗时无法区分——等独占闸门（写线程hold住共享闸门）、append+快照、
+// flush(CHECKPOINT_END)、刷脏页。四者对应四种不同的修法，猜错方向会去优化
+// 完全无辜的阶段。构造时读一次环境变量：运行期翻转没有意义。
+bool diag_ckpt_timing() {
+    static const bool on = std::getenv("WAL_DIAG_CKPT") != nullptr;
+    return on;
+}
+
+long long ms_since(std::chrono::steady_clock::time_point t0) {
+    return static_cast<long long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+}
 
 void put32(std::vector<std::byte>& b, uint32_t v) {
     const auto* p = reinterpret_cast<const std::byte*>(&v);
@@ -197,6 +217,8 @@ Result<Lsn> create_checkpoint(WalEngine& wal, BufferPool& pool,
     //    一致，无逆序。
     CheckpointData d;
     Lsn begin_lsn = kNullLsn;
+    const auto t_start = std::chrono::steady_clock::now();
+    const auto t_gate_wait = std::chrono::steady_clock::now();
     {
         std::unique_lock<std::shared_mutex> gate(
             wal.txn_registry().append_gate());
@@ -211,6 +233,7 @@ Result<Lsn> create_checkpoint(WalEngine& wal, BufferPool& pool,
         d.dpt = collect_dpt(pool);
     }
     d.begin_lsn = begin_lsn;
+    const long long ms_gate = ms_since(t_gate_wait);
 
     // 3. append CHECKPOINT_END（body 里要带上 begin_lsn）
     const Result<std::vector<std::byte>> body = encode_checkpoint(d);
@@ -219,6 +242,7 @@ Result<Lsn> create_checkpoint(WalEngine& wal, BufferPool& pool,
     const Result<Lsn> end =
         wal.append(RecordType::CHECKPOINT_END, 0, kNullLsn, body.value());
     if (!end.ok()) return Result<Lsn>::Err(end.error());
+    const long long ms_append_end = ms_since(t_gate_wait) - ms_gate;
 
     // CHECKPOINT_END 必须**先**持久化，然后才允许刷页。
     //
@@ -226,6 +250,7 @@ Result<Lsn> create_checkpoint(WalEngine& wal, BufferPool& pool,
     // 里的 DPT 描述的是刷盘**之后**的状态，而页已经写完了——redo 起点算错。
     const Status st = wal.flush(end.value());
     if (!st.ok()) return Result<Lsn>::Err("create_checkpoint: " + st.error());
+    const long long ms_flush_end = ms_since(t_gate_wait) - ms_gate - ms_append_end;
 
     // 现在刷脏页。恢复时可以从这条检查点开始，无需重扫全量日志。
     //
@@ -234,6 +259,18 @@ Result<Lsn> create_checkpoint(WalEngine& wal, BufferPool& pool,
     // 后刷盘」顺序的意义所在。
     const Result<FlushResult> fr = pool.flush_dirty(wal);
     if (!fr.ok()) return Result<Lsn>::Err(fr.error());
+
+    if (diag_ckpt_timing()) {
+        // 四段耗时，逐段对应一种病因（见 diag_ckpt_timing 的说明）。
+        std::fprintf(stderr,
+                     "[ckpt] total=%lldms gate=%lldms append_end=%lldms "
+                     "flush_end=%lldms flush_dirty=%lldms pages=%zu\n",
+                     ms_since(t_start), ms_gate, ms_append_end, ms_flush_end,
+                     ms_since(t_gate_wait) - ms_gate - ms_append_end -
+                         ms_flush_end,
+                     fr.value().pages_written);
+        std::fflush(stderr);
+    }
 
     return Result<Lsn>::Ok(end.value());
 }

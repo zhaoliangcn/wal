@@ -249,37 +249,48 @@ Status Transaction::commit() {
             "rollback (it only re-flushes).");
     }
 
-    // 共享闸门覆盖 **append(COMMIT) → flush → 从 ATT 注销** 的全过程。
+    // 共享闸门只覆盖 **append(COMMIT) → 把 ATT 推进到终态**，**不覆盖 fsync**。
     //
-    // 少了它，检查点可以在「COMMIT 已追加、flush 还在等 fsync」的窗口里
-    // 拿到快照：此时事务在 ATT 里仍是 kActive、last_lsn 指向最后一条
-    // UPDATE。恢复期 incremental Analysis 从 CHECKPOINT_BEGIN+1 起扫，
-    // 扫不到更早的 COMMIT，于是 `undo()` 会把**已提交**的事务回滚掉——
-    // 客户端拿到的 commit() 返回值是 OK，数据却没了。
+    // 需要闸门的理由：检查点在同一把闸门下拍 ATT 快照。若 COMMIT 已追加、
+    // ATT 还写着 kActive，快照就会把一个已提交事务记成活跃，恢复时 Undo
+    // 把它回滚掉——而 commit() 已经返回 OK。
     //
-    // 代价是快照要等在途 commit 的 fsync（毫秒级），可以接受；正确性不可。
-    std::shared_lock<std::shared_mutex> gate(
-        wal_.txn_registry().append_gate());
+    // 不需要覆盖 flush 的理由：`finish()` 紧跟在 append 之后（同一次临界区），
+    // 快照只可能看到「已完成」的条目，看不到「已追加 COMMIT 但仍活跃」。
+    // 而「已完成但 COMMIT 尚未 fsync」是安全的：检查点随后要 append 并
+    // fsync 自己的 END，WAL 是连续前缀，那条 COMMIT 必然随之落盘。
+    //
+    // **为什么必须把 fsync 挪出去**（长稳压测 roadmap 4.3 实测）：
+    // 组提交等待是毫秒级的，4 个写线程轮流持共享锁跨 fsync 时，这把锁几乎
+    // 100% 被读方占用，检查点的独占请求要等 13.5 秒才拿到（实测
+    // gate=13550ms，其余三阶段合计 3ms）。后果不是「检查点慢」而是
+    // **回收水位停住、WAL 无限增长**——所有吞吐/句柄判据此时都还正常。
+    // 在锁内做 I/O 是这条饥饿的根因，缩到微秒级临界区后独占请求毫秒内可达。
+    {
+        std::shared_lock<std::shared_mutex> gate(
+            wal_.txn_registry().append_gate());
 
-    // COMMIT 只追加一次。flush 失败后调用方重试 commit() 时，必须只重做
-    // flush——再追加一条 COMMIT 会让同事务出现两条终态记录，Analysis 会把
-    // 第二条的 prev_lsn 判成链断裂而拒绝恢复。
-    if (!commit_appended_) {
-        const Result<Lsn> lsn =
-            wal_.append(RecordType::COMMIT, txn_id_, last_lsn_, {});
-        if (!lsn.ok()) return Status::Err("commit: append failed: " + lsn.error());
-        commit_lsn_ = lsn.value();
-        last_lsn_ = commit_lsn_;
-        commit_appended_ = true;
-        state_ = TxnRunState::kCommitPending;
-        // 在闸门内把 ATT 里的状态推进到终态。万一 flush 失败、条目留在表里，
-        // 后续检查点也不会把它记为「需要 Undo 的活跃事务」。
-        //
-        // 这不会把「未持久化的提交」伪装成已提交：只有当后续记录（包括
-        // 检查点）真的 fsync 成功时，这条 COMMIT 才必然已随之落盘——
-        // WAL 是一条连续前缀，没有任何持久化点能越过它。
-        wal_.txn_registry().finish(txn_id_, TxnStatus::kCommitted,
-                                   commit_lsn_, last_lsn_);
+        // COMMIT 只追加一次。flush 失败后调用方重试 commit() 时，必须只重做
+        // flush——再追加一条 COMMIT 会让同事务出现两条终态记录，Analysis 会
+        // 把第二条的 prev_lsn 判成链断裂而拒绝恢复。
+        if (!commit_appended_) {
+            const Result<Lsn> lsn =
+                wal_.append(RecordType::COMMIT, txn_id_, last_lsn_, {});
+            if (!lsn.ok())
+                return Status::Err("commit: append failed: " + lsn.error());
+            commit_lsn_ = lsn.value();
+            last_lsn_ = commit_lsn_;
+            commit_appended_ = true;
+            state_ = TxnRunState::kCommitPending;
+            // 在闸门内把 ATT 里的状态推进到终态。万一 flush 失败、条目留在
+            // 表里，后续检查点也不会把它记为「需要 Undo 的活跃事务」。
+            //
+            // 这不会把「未持久化的提交」伪装成已提交：只有当后续记录（包括
+            // 检查点）真的 fsync 成功时，这条 COMMIT 才必然已随之落盘——
+            // WAL 是一条连续前缀，没有任何持久化点能越过它。
+            wal_.txn_registry().finish(txn_id_, TxnStatus::kCommitted,
+                                       commit_lsn_, last_lsn_);
+        }
     }
 
     // COMMIT 必须已持久化才返回。这是整个 WAL 存在的前提：调用方拿到
@@ -298,7 +309,11 @@ Status Transaction::commit() {
 
     state_ = TxnRunState::kCommitted;
     // 注销：已提交的事务不再需要 Undo，检查点的 ATT 里不应再有它。
-    // 与 append/flush 同处闸门内，快照不可能看到「已提交但仍标记活跃」。
+    //
+    // 可以在闸门外做：此刻 COMMIT 已持久化，条目也已标记为完成。快照在这里
+    // 插进来只会看到一个 finished 条目（恢复期跳过它），看不到「活跃但已
+    // 提交」——那是唯一危险的状态，而它需要 COMMIT 已追加且条目仍活跃才会
+    // 出现，`finish()` 与 append 同处一个临界区，这个窗口不存在。
     wal_.txn_registry().remove(txn_id_);
 
     // 严格 2PL：锁持有到事务结束。commit 之后才释放。
@@ -319,14 +334,8 @@ Status Transaction::abort() {
             "Retry commit() (it only re-flushes) or reopen the engine.");
     }
 
-    // 共享闸门覆盖两条路径的收尾（注销要改 ATT，必须与检查点快照互斥）。
-    std::shared_lock<std::shared_mutex> gate(
-        wal_.txn_registry().append_gate());
-
-    // ABORT 只追加一次。flush / flush_dirty 失败后重试 abort() 时，必须
-    // 只重做持久化与收尾——再走一遍回滚会追加「ABORT 之后的 CLR + 第二条
-    // ABORT」，Analysis 把已注销事务的后续记录判成链断裂，整份 WAL 拒绝
-    // 恢复。与 commit 的 commit_appended_ 幂等闸门完全对称。
+    // 重试路径：ABORT 已落日志，只重做持久化与收尾（不碰日志链）。
+    // 收尾含两次 fsync，故在闸门外做（见下面的说明）。
     if (state_ == TxnRunState::kAbortPending) {
         return finalize_abort();
     }
@@ -341,6 +350,7 @@ Status Transaction::abort() {
     // undo_next 并继续」，因为它面对的是上次崩溃留下的半截回滚；而运行时
     // abort 是第一次回滚这条链，若也跳过，就会把本事务早先已被回滚过的
     // 部分再回滚一遍——把正确的旧值覆盖成更旧的值。
+    //
     // 必须先让本事务的记录可读：undo_transaction 靠 scan() 遍历 prev_lsn 链，
     // 而 scan 读的是段文件——**只有已持久化的记录才看得见**。append 只是
     // 推进 ring buffer，所以不先 flush 的话，这条链对 undo 自己是不可见的，
@@ -348,38 +358,86 @@ Status Transaction::abort() {
     //
     // 这也顺带满足了一个更强的要求：回滚必须基于已持久化的日志，
     // 否则「回滚失败」与「崩溃」无法区分。
+    //
+    // fsync 放在闸门外：abort 的收尾要做 3–4 次 fsync（pre-flush、CLR 刷脏、
+    // ABORT flush、回滚页刷盘），全在共享闸门内会把检查点的独占请求饿死
+    // ——与 commit 同一个根因，实测见 commit() 的注释。
     const Status pre = wal_.flush(last_lsn_);
     if (!pre.ok()) return Status::Err("abort: flush before undo failed: " + pre.error());
 
-    size_t clrs = 0;
-    Lsn tail = kNullLsn;
-    const Result<size_t> n = undo_transaction(wal_, pool_, txn_id_, last_lsn_,
-                                              &clrs, &tail,
-                                              /*skip_past_clr=*/false);
-    if (!n.ok()) {
-        // 回滚失败时**不写 ABORT**：日志里该事务仍是活跃的，下次恢复会
-        // 重试回滚。写 ABORT 反而会让恢复认为它已经回滚完毕，丢下残留的
-        // 未回滚改动。（此处留在 kRunning：重试 abort() 会基于已持久化的
-        // 日志重走回滚——已恢复的区间被再次覆盖为同一个 before-image，
-        // 幂等，只是日志多几条 CLR。）
-        return Status::Err("abort: undo failed: " + n.error());
+    {
+        // 闸门只覆盖「写 CLR + 应用 before-image + 追加 ABORT + 置状态」。
+        //
+        // 为什么 CLR 的 apply 也要在内：检查点在同一把闸门下采 DPT。若某条
+        // CLR 的 LSN 已小于 CHECKPOINT_BEGIN、而它对应的页还没标脏，DPT 就
+        // 不含该页；redo 起点退到检查点时，这条回滚会被漏掉。
+        std::shared_lock<std::shared_mutex> gate(
+            wal_.txn_registry().append_gate());
+
+        size_t clrs = 0;
+        Lsn tail = kNullLsn;
+        const Result<size_t> n = undo_transaction(wal_, pool_, txn_id_,
+                                                  last_lsn_, &clrs, &tail,
+                                                  /*skip_past_clr=*/false);
+        if (!n.ok()) {
+            // 回滚失败时**不写 ABORT**：日志里该事务仍是活跃的，下次恢复会
+            // 重试回滚。写 ABORT 反而会让恢复认为它已经回滚完毕，丢下残留的
+            // 未回滚改动。（此处留在 kRunning：重试 abort() 会基于已持久化的
+            // 日志重走回滚——已恢复的区间被再次覆盖为同一个 before-image，
+            // 幂等，只是日志多几条 CLR。）
+            //
+            // 但**已写下的 CLR 必须反映到 ATT 的 last_lsn**：检查点的快照
+            // 若落在这之后，会把这个事务记为 active + 过时的 UPDATE 位置，
+            // 而 CLR 的 LSN 又在扫描区间之外——恢复会重复回滚。
+            // undo_transaction 现在逐条吐 last_written，正是为了这条路径。
+            if (tail != kNullLsn) wal_.txn_registry().touch(txn_id_, tail);
+            return Status::Err("abort: undo failed: " + n.error());
+        }
+
+        // prev_lsn 必须指向回滚后的最后一条日志（最后一条 CLR），不是回滚前的
+        // last_lsn_ —— 后者会让链校验把这次正常回滚误判为链断裂。
+        const Result<Lsn> ab =
+            wal_.append(RecordType::ABORT, txn_id_, tail, {});
+        if (!ab.ok())
+            return Status::Err("abort: append ABORT failed: " + ab.error());
+
+        // ABORT 已落日志：从这一刻起事务进入 kAbortPending，此后任何失败都
+        // 只能走 finalize_abort 的「只重 flush」收尾路径（见 kAbortPending
+        // 注释）。
+        abort_lsn_ = ab.value();
+        abort_appended_ = true;
+        state_ = TxnRunState::kAbortPending;
+
+        // **必须与 ABORT 的 append 同处一次临界区**：把 ATT 条目标成终态。
+        //
+        // 少了这一步，回滚期间拍的检查点会记下「active + last_lsn = 最后一条
+        // UPDATE」，而 CLR 的 LSN 都小于检查点、落在恢复的扫描区间之外。
+        // 恢复于是从那条 UPDATE 重新回滚——页上早已是 CLR 写回的旧值，前置
+        // 校验当场报「当前值 != after-image」，**整份恢复失败**（长稳压测
+        // roadmap 4.3 实测命中：txn .../seq 13，页 6 偏移 64）。
+        //
+        // 为什么可以早于 ABORT 的 fsync：一条**持久化**的检查点若记着
+        // 「aborted」，它的 CHECKPOINT_END 必然在 ABORT 之后 fsync 成功，
+        // 而 WAL 是连续前缀——ABORT 因此必然已持久化。反之（检查点没落盘）
+        // 恢复会用更早的检查点，那时 CLR 落在扫描区间内，链遍历会按
+        // CLR 的 prev_lsn 正确跳过已回滚的部分。两个方向都安全。
+        wal_.txn_registry().finish(txn_id_, TxnStatus::kAborted, abort_lsn_,
+                                   abort_lsn_);
     }
-
-    // prev_lsn 必须指向回滚后的最后一条日志（最后一条 CLR），不是回滚前的
-    // last_lsn_ —— 后者会让链校验把这次正常回滚误判为链断裂。
-    const Result<Lsn> ab = wal_.append(RecordType::ABORT, txn_id_, tail, {});
-    if (!ab.ok()) return Status::Err("abort: append ABORT failed: " + ab.error());
-
-    // ABORT 已落日志：从这一刻起事务进入 kAbortPending，此后任何失败都
-    // 只能走 finalize_abort 的「只重 flush」收尾路径（见 kAbortPending 注释）。
-    abort_lsn_ = ab.value();
-    abort_appended_ = true;
-    state_ = TxnRunState::kAbortPending;
     return finalize_abort();
 }
 
 Status Transaction::finalize_abort() {
-    // 前置：state_ == kAbortPending，且调用方持有 append_gate 共享锁。
+    // 前置：state_ == kAbortPending。**不要求调用方持有 append_gate**——
+    // 本函数只做持久化、刷页与 ATT 收尾，不再追加任何事务记录（理由见
+    // commit() 里关于「在锁内做 I/O」的说明）。
+    //
+    // 收尾期间 ATT 里该事务仍是 kActive：快照若此刻插进来，会把它记成
+    // 待 Undo。这是**保守**的，不会损坏数据——锁要到本函数结束才释放，
+    // 没有任何 winner 能在这段时间写过同一区间，恢复期再回滚一次只会
+    // 写出同一份 before-image（幂等）。反过来（先标 aborted、后持久化
+    // ABORT）才危险：ABORT 没落盘时崩溃，恢复会以为它已回滚完毕。
+    //
     // ABORT 必须**先**持久化再返回。flush_dirty 只保证 WAL 刷到 max page_lsn，
     // 而 page_lsn 是各 CLR 的 LSN——ABORT 追加在它们之后，LSN 更大，
     // 不会被 flush_dirty 覆盖。所以必须显式 flush(ABORT)。
@@ -407,9 +465,9 @@ Status Transaction::finalize_abort() {
 
     last_lsn_ = abort_lsn_;
     state_ = TxnRunState::kAborted;
-    // 先落终态再摘除（与 commit 同款），然后才允许快照看到这张表。
-    wal_.txn_registry().finish(txn_id_, TxnStatus::kAborted, abort_lsn_,
-                               abort_lsn_);
+    // ATT 条目在 abort() 的临界区里就已标成 kAborted（与 ABORT 的 append
+    // 同一临界区，理由见那里）；这里只做注销——移除一个**已完成**的条目
+    // 不会让快照漏掉活跃事务，故可在闸门外进行。
     wal_.txn_registry().remove(txn_id_);
 
     // 锁在 abort 走完之后才释放。若在开头释放，别的事务会在 CLR 还没写完

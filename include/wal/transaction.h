@@ -106,7 +106,9 @@ private:
 
     // kAbortPending 的收尾：flush(ABORT) → flush_dirty → 注销 + 放锁。
     // 幂等：只重做持久化与收尾，不追加任何记录、不再回滚。
-    // 调用方须已持有 append_gate 共享锁（收尾要把事务从 ATT 摘除）。
+    // **不要求持有 append_gate**：收尾只做 I/O 与 ATT 收尾（注销已完成的
+    // 条目不会让快照漏掉活跃事务）。在锁内做 fsync 会把检查点的独占请求
+    // 饿死——长稳压测实测 13.5 秒，见 transaction.cpp 的 commit() 说明。
     Status finalize_abort();
 
     WalEngine& wal_;

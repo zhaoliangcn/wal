@@ -385,6 +385,11 @@ Result<size_t> undo_transaction(WalEngine& wal, BufferPool& pool,
         ++applied_since_flush;
         ++clrs;
         tail = clr.value();
+        // 每写一条 CLR 就刷新输出参数：回滚可能**中途失败**（页读不出、
+        // 链断裂）。调用方（Transaction::abort）要把这个位置写回 ATT 的
+        // last_lsn，否则回滚期间拍的检查点会记下过时的起点，恢复时重复
+        // 回滚已经回滚过的记录。只在函数末尾赋值会让错误路径拿不到它。
+        if (last_written != nullptr) *last_written = tail;
         ++undone;
 
         cur = undo_next;
