@@ -115,9 +115,10 @@ void test_basic_with_wal(const std::string& base) {
     WalEngine wal({wal_dir});
     CHECK(wal.open().ok());
 
-    // 必须先写 WAL 再标脏：flush_dirty 会结构性地把 WAL 刷到 page_lsn，
-    // 若对应的日志记录根本不存在，flush 将永久等待（这是 WAL-before-page
-    // 的正确代价，不是缺陷）。
+    // 必须先写 WAL 再标脏：flush_dirty 会结构性地把 WAL 刷到 page_lsn。
+    // 若对应的日志记录根本不存在，flush_dirty 会**显式报错**（见 B13），
+    // 而不是等一个永不出现的位置——WAL-before-page 无法满足时只有两种
+    // 诚实的结果：报错或挂起，显式报错是其中唯一可诊断的。
     auto rec = wal.append(RecordType::UPDATE, 1, kNullLsn, body_of("u"));
     CHECK(rec.ok());
     CHECK(wal.flush(rec.value()).ok());
@@ -242,6 +243,46 @@ void test_no_page_write_when_wal_cannot_sync(const std::string& base) {
     CHECK_MSG(raw->writes == 1, "重试后应写入 1 页");
     CHECK_MSG(raw->durable_at_write >= lsns[0],
               "重试写页时 WAL 必须已持久化到 page_lsn");
+}
+
+// B13: page_lsn 越过 WAL 末尾 → 显式失败，而不是等一个永不出现的位置
+//
+// `flush_dirty` 必须先让 WAL 持久化到 max(page_lsn)。若某页的 page_lsn
+// 比 `next_lsn()` 还大，这个位置永远不会被追加，`wait_durable` 会一直等
+// ——**挂起**是最糟的失败形态：没有错误、没有超时、只有卡死。
+//
+// 真实路径不会产生这种页（page_lsn 一律来自已追加的记录，必然 < next_lsn），
+// 但它可以通过人工构造或错误的恢复代码出现，所以判据写成显式的。
+void test_flush_dirty_rejects_future_page_lsn(const std::string& base) {
+    const std::string wal_dir = base + "/future_lsn";
+    std::filesystem::remove_all(wal_dir);
+    WalEngine wal({wal_dir});
+    CHECK(wal.open().ok());
+
+    auto rec = wal.append(RecordType::UPDATE, 1, kNullLsn, body_of("u"));
+    CHECK(rec.ok());
+    CHECK(wal.flush(rec.value()).ok());
+
+    auto store = std::unique_ptr<MemStore>(new MemStore());
+    MemStore* raw = store.get();
+    BufferPool pool(std::move(store), BufferPoolOptions{8});
+
+    // 比 WAL 末尾还大 100：这个 LSN 对应的记录不存在，也永远不会存在
+    const Lsn future = wal.next_lsn() + 100;
+    put_text(pool, 7, 0, "future", future);
+    CHECK_MSG(pool.dirty_count() == 1, "前提：页已是脏的");
+
+    const auto fr = pool.flush_dirty(wal);
+    CHECK_MSG(!fr.ok(), "page_lsn 越过 WAL 末尾时 flush_dirty 必须报错而非挂起");
+    if (!fr.ok()) {
+        CHECK_MSG(fr.error().find("beyond WAL end") != std::string::npos,
+                  ("错误信息应指明 page_lsn 越过 WAL 末尾: " +
+                   fr.error()).c_str());
+        CHECK_MSG(fr.error().find("page 7") != std::string::npos,
+                  "错误信息应指明是哪个页");
+    }
+    CHECK_MSG(raw->writes == 0, "拒绝时不得写任何页");
+    CHECK_MSG(pool.dirty_count() == 1, "拒绝后页仍应是脏的（现场未被破坏）");
 }
 
 // B2b: 未 open() 的引擎上调用公开访问器不得崩溃
@@ -650,6 +691,8 @@ int main() {
         {"wal_before_page", test_wal_before_page},
         {"no_page_write_when_wal_cannot_sync",
          test_no_page_write_when_wal_cannot_sync},
+        {"flush_dirty_rejects_future_page_lsn",
+         test_flush_dirty_rejects_future_page_lsn},
         {"capacity_exhaustion", test_capacity_exhaustion},
         {"rec_lsn_captured_on_first_dirty",
          test_rec_lsn_captured_on_first_dirty},

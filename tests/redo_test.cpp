@@ -8,6 +8,7 @@
 // 第 2、3 条若搞错，undo 会被静默反转——回滚看起来成功了，数据却是错的。
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -680,6 +681,190 @@ void test_undo_rejects_winner_clobber(const std::string& base) {
     }
 }
 
+// R13: Undo 链遍历与顺序扫描的 I/O 合并（roadmap 2.3）
+//
+// 判据不用「快了多少」（机器相关），用两个可数的东西：
+//   · 顺序扫描时每次 pread 搬了多少条记录。旧路径是「每条记录两次 pread」
+//     （头 + 体）＝ 0.5 条/次；顺序缓冲后是每 32 KiB 一次，几百条/次；
+//   · 回滚一条 N 条记录的链需要几次 read_range_stream。旧路径每步一次
+//     `scan(cur, cur+1)`＝ N 次；窗口预读后是 N/256 量级。
+//
+// A/B 照 1.4 的做法：WAL_READ_UNBUFFERED=1 关掉顺序缓冲（构造时读取），
+// 同一用例反过来断言旧行为（pread ≥ 记录数）——改进是跑出来的，不是算出来的。
+// 窗口预读没有开关（旧路径已删除），因此它用**绝对上界**断言：
+// 旧实现必然等于 N，新实现必须 ≤ N/16。
+namespace {
+
+void set_env(const char* key, const char* value) {
+#ifdef _WIN32
+    _putenv_s(key, value);   // 空串 = 删除该变量
+#else
+    if (value == nullptr || *value == '\0') {
+        unsetenv(key);
+    } else {
+        setenv(key, value, 1);
+    }
+#endif
+}
+
+struct IoNumbers {
+    bool buffered{true};
+    uint64_t scan_records{0};
+    uint64_t scan_preads{0};
+    uint64_t undo_calls{0};
+    uint64_t undo_preads{0};
+    size_t undone{0};
+    int page_flushes{0};   // 回滚期间 PageStore::sync 的次数（= 刷盘批次）
+};
+
+// 建一份「单事务 N 条 UPDATE，崩溃时未提交」的日志，依次测量顺序扫描与
+// 回滚的 I/O 计数。buffered 决定是否关掉顺序读缓冲（A/B 的另一半）。
+//
+// distinct_pages 决定链上的更新铺到几个页上：1 = 全部落在同一页（测「刷盘
+// 次数」——按条数计数会刷 N/16 次，按脏页计数只刷到容量满为止）；取大于
+// 池容量（16）的值则测「批量化没有把池撑爆」（旧实现自己就踩过 exhausted）。
+IoNumbers measure_undo_io(const std::string& dir, size_t n, bool buffered,
+                          size_t distinct_pages) {
+    set_env("WAL_READ_UNBUFFERED", buffered ? "" : "1");
+    std::filesystem::remove_all(dir);
+
+    IoNumbers out;
+    out.buffered = buffered;
+
+    WalEngine wal({dir});   // 构造时读取 WAL_READ_UNBUFFERED
+    CHECK(wal.open().ok());
+    auto store_owner = std::unique_ptr<MemStore>(new MemStore());
+    MemStore* store = store_owner.get();
+    BufferPool pool(std::move(store_owner), BufferPoolOptions{16});
+
+    // 每个页上「最后一条更新写下的值 + 它的 LSN」，用来摆出崩溃瞬间的现场：
+    // 页上留着该页最新一次更新的 after-image（undo 的前置校验按它判）。
+    std::vector<std::string> page_val(distinct_pages, "0000");
+    std::vector<Lsn> page_lsn(distinct_pages, kNullLsn);
+
+    const auto b = wal.append(RecordType::BEGIN, 7, kNullLsn, {});
+    CHECK(b.ok());
+    Lsn prev = b.value();
+    for (size_t i = 1; i <= n; ++i) {
+        const size_t slot = (i - 1) % distinct_pages;
+        const PageId page = static_cast<PageId>(1 + slot);
+        char nv[8];
+        std::snprintf(nv, sizeof(nv), "%04zu", i % 10000);
+        const std::string next_val(nv, 4);
+        const auto u = wal.append(RecordType::UPDATE, 7, prev,
+                                  update_body(page, 0, page_val[slot], next_val));
+        CHECK(u.ok());
+        prev = u.value();
+        page_val[slot] = next_val;
+        page_lsn[slot] = u.value();
+    }
+    CHECK(wal.flush(prev).ok());
+    for (size_t slot = 0; slot < distinct_pages; ++slot) {
+        if (page_lsn[slot] == kNullLsn) continue;   // 该页没被写过
+        // 摆现场本身也会把池撑满（40 页 > 16 帧），中途刷一次。
+        // 这些页的 page_lsn 都是真实 LSN（< WAL 末尾），刷盘安全；
+        // page_flushes 从 syncs_before 起算，这里的刷盘不计入测量。
+        if (pool.dirty_count() >= 8) {
+            CHECK(pool.flush_dirty(wal).ok());
+        }
+        set_text(pool, static_cast<PageId>(1 + slot), 0, page_val[slot],
+                 page_lsn[slot]);
+    }
+
+    // 1) 顺序扫描整份日志
+    const auto s0 = wal.read_stats();
+    size_t scanned = 0;
+    const auto sc = wal.scan_stream(1, wal.next_lsn(), [&](const WalRecord&) {
+        ++scanned;
+        return Status::Ok();
+    });
+    CHECK(sc.ok());
+    const auto s1 = wal.read_stats();
+    out.scan_records = s1.records - s0.records;
+    out.scan_preads = s1.preads - s0.preads;
+
+    // 2) 回滚这条链（降序走完 n 步）
+    const AnalysisResult an = analyze(wal, 1, wal.next_lsn());
+    const auto u0 = wal.read_stats();
+    const int syncs_before = store->syncs;
+    const auto ur = undo(wal, pool, an);
+    const auto u1 = wal.read_stats();
+    out.undo_calls = u1.range_calls - u0.range_calls;
+    out.undo_preads = u1.preads - u0.preads;
+    out.undone = ur.ok() ? ur.value().records_undone : 0;
+    out.page_flushes = store->syncs - syncs_before;
+    CHECK_MSG(ur.ok(), ("undo 应成功: " + (ur.ok() ? std::string() : ur.error())).c_str());
+
+    set_env("WAL_READ_UNBUFFERED", "");   // 还原，别影响后续用例
+    return out;
+}
+
+}  // namespace
+
+void test_undo_io_coalescing(const std::string& base) {
+    const size_t kN = 1024;
+
+    const IoNumbers buf = measure_undo_io(base + "/io_buffered", kN, true, 1);
+    const IoNumbers old =
+        measure_undo_io(base + "/io_unbuffered", kN, false, 1);
+    // 40 个页 > 池容量 16：批量化必须既不撑爆池，也不按条数刷盘
+    const IoNumbers wide = measure_undo_io(base + "/io_wide", kN, true, 40);
+
+    std::printf("    buffered  : scan %llu rec/%llu pread | undo %llu calls/"
+                "%llu pread, %d page flush (undone %zu)\n",
+                (unsigned long long)buf.scan_records,
+                (unsigned long long)buf.scan_preads,
+                (unsigned long long)buf.undo_calls,
+                (unsigned long long)buf.undo_preads, buf.page_flushes,
+                buf.undone);
+    std::printf("    unbuffered: scan %llu rec/%llu pread | undo %llu calls/"
+                "%llu pread, %d page flush (undone %zu)\n",
+                (unsigned long long)old.scan_records,
+                (unsigned long long)old.scan_preads,
+                (unsigned long long)old.undo_calls,
+                (unsigned long long)old.undo_preads, old.page_flushes,
+                old.undone);
+    std::printf("    40 pages  : %d page flush (undone %zu)\n",
+                wide.page_flushes, wide.undone);
+
+    CHECK_MSG(buf.undone == kN, "整条链都应回滚");
+    CHECK_MSG(old.undone == kN, "A/B 组也应回滚同样条数");
+    CHECK_MSG(wide.undone == kN, "40 页超容量的链也应整条回滚（不得 exhausted）");
+
+    // 顺序缓冲：每次 pread 至少 8 条记录（旧路径 0.5 条/次 → 至少 16 倍）
+    if (buf.scan_preads != 0) {
+        CHECK_MSG(buf.scan_records >= 8 * buf.scan_preads,
+                  "顺序扫描应做到每次 pread ≥ 8 条记录");
+    } else {
+        CHECK_MSG(false, "顺序扫描应至少发生一次 pread");
+    }
+    // 关掉缓冲：回到「每条记录 ≥1 次 pread」的旧路径（头 + 体）
+    CHECK_MSG(old.scan_preads >= old.scan_records,
+              "WAL_READ_UNBUFFERED=1 应复现逐记录 pread 的旧行为");
+
+    // 窗口预读：N 步链遍历只开 N/16 以下次读；旧实现是 N 次
+    CHECK_MSG(buf.undo_calls <= kN / 16,
+              "窗口预读应把 N 次链跳转压到 N/16 以内");
+    // 回滚阶段的 pread：窗口 + 缓冲之后是个位/两位数（旧实现 ≈ 2N）
+    CHECK_MSG(buf.undo_preads <= 64, "回滚千条链的 pread 次数应在两位数以内");
+    CHECK_MSG(old.undo_preads >= kN / 2,
+              "关闭缓冲后回滚的 pread 应回到 O(N) 量级");
+
+    // 刷盘次数（1.3 之后每次刷盘 = 3 个 fsync，这是 2.3 要还的账）：
+    // 1024 条全落在同一页，旧实现按条数计数 → ceil(1024/16) = 64 次；
+    // 按脏页计数后，一个页永远填不满 16 帧，只剩收尾那一次。
+    CHECK_MSG(buf.page_flushes <= 2,
+              "同一页改 1024 次不应按条数刷盘（旧行为 64 次）");
+    // 多页时仍必须分批刷：脏页到容量才刷。注意这里的次数**不可能**远小于
+    // N/16——工作集 40 页 > 池容量 16 帧，每 16 次修改就必然要把 16 页推下去，
+    // 这是容量决定的，不是策略浪费。所以只断言「没有退化成逐条刷盘」
+    // （N 次）与「确实在批量刷」（≥2）两端。
+    CHECK_MSG(wide.page_flushes >= 2,
+              "多页超容量时必须分批刷盘（否则会在中途 exhausted）");
+    CHECK_MSG(wide.page_flushes <= kN / 8,
+              "多页刷盘次数应远小于逐条刷盘的 N 次");
+}
+
 void test_redo_rejects_corrupt_body(const std::string& base) {
     const std::string wal_dir = base + "/redo_corrupt";
     std::filesystem::remove_all(wal_dir);
@@ -758,6 +943,7 @@ int main(int argc, char** argv) {
          test_redo_workload_exceeds_capacity},
         {"undo_global_lsn_order", test_undo_global_lsn_order},
         {"undo_rejects_winner_clobber", test_undo_rejects_winner_clobber},
+        {"undo_io_coalescing", test_undo_io_coalescing},
         {"redo_rejects_corrupt_body", test_redo_rejects_corrupt_body},
         {"flush_dirty_sync_failure_keeps_dirty",
          test_flush_dirty_sync_failure_keeps_dirty},
@@ -770,6 +956,7 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(dir, ec);
         c.fn(dir);
         std::printf("  %-40s %s\n", c.name, failures == before ? "ok" : "FAILED");
+        std::fflush(stdout);   // 逐个用例落盘：某个用例挂住时能看出是哪个
     }
 
     if (failures != 0) {
