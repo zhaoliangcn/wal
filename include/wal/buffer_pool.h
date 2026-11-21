@@ -116,6 +116,12 @@ public:
 private:
     std::string path_;
     int fd_{-1};
+    // 构造时这个文件是否**新建**的。新建的页文件必须先让目录项持久化，
+    // 再对内容 fsync：fsync(fd) 只保证内容，不保证「名字出现在目录里」。
+    // 否则断电后整个页文件可能消失，而 WAL 完好 —— 检查点之前的页状态
+    // 就永久丢了（redo 只从检查点起）。
+    bool created_{false};
+    bool dir_synced_{false};
     std::mutex mutex_;
 };
 

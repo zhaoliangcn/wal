@@ -24,6 +24,13 @@ uint32_t page_trailer_crc(const std::byte* data) {
     return crc32c_extend(0xFFFFFFFFu, data, kPageSize) ^ 0xFFFFFFFFu;
 }
 
+// 页文件所在目录（供目录项 fsync 用）。字符串切分而不是 path::parent_path：
+// 后者在 Windows 上给出反斜杠形式，与断电模型按 '/' 记的键对不上。
+std::string parent_dir(const std::string& path) {
+    const size_t pos = path.find_last_of("/\\");
+    return pos == std::string::npos ? std::string(".") : path.substr(0, pos);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- FilePageStore
@@ -34,6 +41,7 @@ FilePageStore::FilePageStore(std::string path) : path_(std::move(path)) {
     if (p.has_parent_path()) {
         fs::create_directories(p.parent_path(), ec);
     }
+    created_ = !io::exists_raw(path_.c_str());
     fd_ = io::open_rw(path_.c_str());
 }
 
@@ -121,6 +129,23 @@ Status FilePageStore::write(PageId id, const std::vector<std::byte>& data) {
 Status FilePageStore::sync() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (fd_ < 0) return Status::Err("page store not open: " + path_);
+    // 新建页文件的**目录项**必须先持久化，再对内容 fsync。
+    //
+    // fsync(fd) 只保证文件内容落盘，不保证「这个文件名出现在目录里」。
+    // 页文件是页面内容的唯一副本，目录项丢失 = 整个页文件消失，而 WAL
+    // 完好——此时 redo 只从检查点起重放，检查点之前的页状态永久丢失
+    // （而引擎会「成功地」恢复，是静默丢数据）。由 roadmap 1.2 的元数据
+    // 丢失注入测出（design-c++17.md §12.5）。
+    //
+    // kUnsupported（Windows）不报错也不重试：平台做不到，如实降级。
+    if (created_ && !dir_synced_) {
+        std::string derr;
+        const io::DirSyncResult ds = io::fsync_dir(parent_dir(path_), &derr);
+        if (ds == io::DirSyncResult::kFailed) {
+            return Status::Err("page store directory fsync failed: " + derr);
+        }
+        dir_synced_ = true;
+    }
     if (io::fsync(fd_) != 0) {
         return Status::Err("page store fsync failed: " + path_);
     }
