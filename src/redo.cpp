@@ -2,10 +2,104 @@
 #include "wal/redo.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 
 namespace wal {
+
+namespace {
+
+// 环境变量读取。Windows 上 std::getenv 会触发 MSVC 的弃用告警，走 getenv_s；
+// 与 buffer_pool.cpp 的 env_set 同一套做法，但这里需要值而不只是「是否设置」。
+std::string env_str(const char* name) {
+#ifdef _WIN32
+    char buf[64] = {0};
+    size_t sz = 0;
+    if (getenv_s(&sz, buf, sizeof(buf), name) == 0 && sz > 0) return buf;
+    return {};
+#else
+    const char* v = std::getenv(name);
+    return (v != nullptr) ? std::string(v) : std::string();
+#endif
+}
+
+UndoVerify parse_policy(const std::string& v) {
+    if (v == "off" || v == "0") return UndoVerify::kOff;
+    if (v == "warn") return UndoVerify::kWarn;
+    // 认不出来的值一律按 strict 处理：这是「更强」的方向，误配不会放松防线。
+    return UndoVerify::kStrict;
+}
+
+// 进程内累计的不符次数（观测用：测试断言「确实抓到了」）。
+std::atomic<size_t> g_mismatches{0};
+
+// 只把前 16 字节打进错误信息：完整的 4KB 差异没有诊断价值，反而淹没现场。
+std::string hex_head(const std::vector<std::byte>& v) {
+    static const char* kHex = "0123456789abcdef";
+    std::string s;
+    const size_t n = std::min<size_t>(v.size(), 16);
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned b = static_cast<unsigned>(v[i]);
+        s.push_back(kHex[b >> 4]);
+        s.push_back(kHex[b & 0xF]);
+    }
+    if (v.size() > n) s += "...";
+    return s;
+}
+
+}  // namespace
+
+UndoVerify undo_verify_policy() noexcept {
+    // 只解析一次：策略是进程级常量，逐条日志解析环境变量不值得。
+    static const UndoVerify policy = parse_policy(env_str("WAL_UNDO_VERIFY"));
+    return policy;
+}
+
+size_t undo_verify_mismatches() noexcept { return g_mismatches.load(); }
+
+Result<Lsn> undo_change(BufferPool& pool, WalEngine& wal, uint64_t txn_id,
+                        Lsn prev_lsn, const DataChange& c,
+                        const std::vector<std::byte>& rec_body) {
+    const UndoVerify policy = undo_verify_policy();
+
+    // ---- 1) 校验（必须在写 CLR 之前，理由见 redo.h）----
+    // after-image 为空（DELETE 形态）时没有「应该还在」的值可比，
+    // 详见 redo.h 的边界说明：跳过校验，行为与旧实现一致。
+    if (policy != UndoVerify::kOff && !c.new_value.empty()) {
+        const Result<std::vector<std::byte>> cur =
+            pool.peek_bytes(c.page_id, c.offset_in_page, c.new_value.size());
+        if (!cur.ok()) return Result<Lsn>::Err(cur.error());
+
+        if (cur.value() != c.new_value) {
+            ++g_mismatches;
+            std::string msg =
+                "undo: 页 " + std::to_string(c.page_id) + " 偏移 " +
+                std::to_string(c.offset_in_page) + " 长度 " +
+                std::to_string(c.new_value.size()) + " 的当前值 " +
+                hex_head(cur.value()) + " 不等于待回滚记录的 after-image " +
+                hex_head(c.new_value) + "（txn " + std::to_string(txn_id) +
+                "）。这段字节在 loser 之后被别的写碰过——无锁事务与已提交"
+                "事务写了同一区间，或日志里的 before-image 本身就是陈旧读。"
+                "继续回滚会覆盖掉不属于该事务的值，因此不写 CLR、不改页。";
+            if (policy == UndoVerify::kStrict) return Result<Lsn>::Err(msg);
+            std::fprintf(stderr, "WARN %s\n", msg.c_str());
+            std::fflush(stderr);
+        }
+    }
+
+    // ---- 2) 写 CLR ----
+    const Result<Lsn> clr =
+        wal.append(RecordType::CLR, txn_id, prev_lsn, rec_body);
+    if (!clr.ok()) return Result<Lsn>::Err(clr.error());
+
+    // ---- 3) 应用 before-image（page_lsn 取 CLR 的 LSN）----
+    const Status st = apply_change(pool, c, clr.value(), /*undo_action=*/true);
+    if (!st.ok()) return Result<Lsn>::Err(st.error());
+    return clr;
+}
 
 Lsn compute_redo_start(const DirtyPageTable& dpt) {
     Lsn start = kNullLsn;
@@ -182,18 +276,16 @@ Result<size_t> undo_transaction(WalEngine& wal, BufferPool& pool,
 
         undo_next = rec.header.prev_lsn;
 
-        // CLR 必须先写、后应用页。这样 page_lsn = CLR 的 LSN，
-        // flush_dirty 会把 WAL 刷到 CLR 的位置才写页——CLR 的持久化
-        // 由此被 WAL-before-page 自动保证，无需额外 fsync。
+        // 一条语句完成「校验 → 写 CLR → 应用页」。三步的顺序是不变量，
+        // 因此不在这里展开（见 redo.h 的 undo_change 说明）。
+        //
+        // CLR 先于页写：page_lsn = CLR 的 LSN，flush_dirty 会把 WAL 刷到
+        // CLR 的位置才写页——CLR 的持久化由 WAL-before-page 自动保证。
         const Result<Lsn> clr =
-            wal.append(RecordType::CLR, txn_id, undo_next, rec.body);
+            undo_change(pool, wal, txn_id, undo_next, c.value(), rec.body);
         if (!clr.ok()) return Result<size_t>::Err(clr.error());
         ++clrs;
         tail = clr.value();
-
-        const Status st =
-            apply_change(pool, c.value(), clr.value(), /*undo_action=*/true);
-        if (!st.ok()) return Result<size_t>::Err(st.error());
         ++undone;
 
         if (++since_flush >= flush_every) {
@@ -284,6 +376,11 @@ Result<UndoResult> undo(WalEngine& wal, BufferPool& pool,
     // **已提交**事务写过同一字节时，loser 的 before-image 仍会覆盖 winner
     // 的值——严格 2PL 下不存在这种交错，全局排序救不了「读到的就是脏值」。
     // 见 transaction.h：无锁模式仅供单线程 / 区间不相交场景。
+    //
+    // 但这不再是**静默**损坏：每条回滚都过 undo_change，它在写 CLR 之前
+    // 校验页上仍是该记录的 after-image，不符即报错且**不写 CLR**（UndoVerify）。
+    // 校验若放在写 CLR 之后，一条永远无法应用的 CLR 会留在日志里，下一次
+    // 恢复的 redo 会无条件重放它，把被拒绝的覆盖换个时间点补上。
     std::vector<UndoItem> queue;
     for (const auto& kv : analysis.active_txns) {
         if (kv.second.finished() || kv.second.last_lsn == kNullLsn) continue;
@@ -302,22 +399,20 @@ Result<UndoResult> undo(WalEngine& wal, BufferPool& pool,
     // 每个事务「最后一条 CLR」的 LSN（ABORT 的 prev_lsn 依据，见下）。
     std::unordered_map<uint64_t, Lsn> tail_by_txn;
 
-    // 全局降序逐条：先写 CLR（WAL-before-page 由 apply_change→flush_dirty
-    // 的顺序自动保证），再应用 before-image。
+    // 全局降序逐条：每条都走 undo_change（校验 → 写 CLR → 应用 before-image；
+    // WAL-before-page 由「page_lsn = CLR 的 LSN 」+ flush_dirty 保证）。
     for (const UndoItem& item : queue) {
         const Result<DataChange> c = decode_data_change(item.body);
         if (!c.ok()) return Result<UndoResult>::Err(c.error());
         const Status v = validate_update_lengths(c.value());
         if (!v.ok()) return Result<UndoResult>::Err(v.error());
 
-        const Result<Lsn> clr =
-            wal.append(RecordType::CLR, item.txn_id, item.prev_lsn, item.body);
+        // 与运行时 abort 共用 undo_change：校验 → 写 CLR → 应用页。
+        // 两步回滚路径共用同一次校验，检测能力才不会随调用路径而异。
+        const Result<Lsn> clr = undo_change(pool, wal, item.txn_id,
+                                           item.prev_lsn, c.value(), item.body);
         if (!clr.ok()) return Result<UndoResult>::Err(clr.error());
         ++res.clrs_written;
-
-        const Status st =
-            apply_change(pool, c.value(), clr.value(), /*undo_action=*/true);
-        if (!st.ok()) return Result<UndoResult>::Err(st.error());
         ++res.records_undone;
 
         // tail_by_txn 语义见下方 ABORT 注释：该事务「最后一条 CLR」的 LSN。

@@ -55,6 +55,12 @@ public:
     //     （崩溃前已提交者）写过同一字节时，loser 的 before-image 仍会盖掉
     //     winner 的值——「读到的就是脏值」，任何回滚顺序都救不了。
     //   严格 2PL（传入 locks）下不存在这两种交错。见 lock_manager.h。
+    //
+    // 「没有兜底」指的是**没有自动修正**：交错一旦发生就无法还原正确答案。
+    // 但它不再是静默的——两条回滚路径都经 redo.h 的 undo_change，在写
+    // CLR 之前校验「页当前值 == 待回滚记录的 after-image」，不符即显式
+    // 报错并中止回滚（roadmap 1.4a）。把无锁模式用于并发区间相交的代码
+    // 会得到一条明确的失败，而不是一份看着正常的错误数据。
     Transaction(WalEngine& wal, BufferPool& pool, uint64_t txn_id);
     Transaction(WalEngine& wal, BufferPool& pool, uint64_t txn_id,
                 LockManager& locks);

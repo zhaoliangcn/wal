@@ -310,6 +310,17 @@ public:
     // 幂等，正确性不依赖持久化的 page_lsn。
     Result<Lsn> page_lsn(PageId id) const;
 
+    // 只读快照：页内 [offset, offset+len) 的当前字节（不在缓存则按需载入）。
+    //
+    // **不标脏、不动 page_lsn、不改变页的可驱逐性**——它只回答「这一页此刻
+    // 是什么」。唯一用途是 Undo 前置校验（redo.h 的 undo_change）：应用
+    // before-image 之前确认页上确实是这条记录写下的 after-image。
+    // 与 apply_bytes 一样在池锁内拷贝，因此不会读到刷盘中途的撕裂状态。
+    //
+    // 偏移 + 长度越界、或页载入失败都返回错误（撕裂页读不出来必须显式报错）。
+    Result<std::vector<std::byte>> peek_bytes(PageId id, uint32_t offset,
+                                             size_t len);
+
     // LSN 空间回绕（truncate 后分配器重置）之后调用：清空所有**干净**页的
     // page_lsn / rec_lsn。旧值属于已回绕的 LSN 纪元：留着它会让下一次
     // flush_dirty 去等一个「新纪元要写很多条记录才能到达」的水位（过度

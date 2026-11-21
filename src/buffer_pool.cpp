@@ -584,6 +584,30 @@ Status BufferPool::apply_bytes(PageId id, uint32_t offset,
     return Status::Ok();
 }
 
+Result<std::vector<std::byte>> BufferPool::peek_bytes(PageId id, uint32_t offset,
+                                                    size_t len) {
+    if (len == 0) {
+        return Result<std::vector<std::byte>>::Err(
+            "peek_bytes: empty range for page " + std::to_string(id));
+    }
+    if (static_cast<size_t>(offset) + len > kPageSize) {
+        return Result<std::vector<std::byte>>::Err(
+            "peek_bytes: offset " + std::to_string(offset) + " + len " +
+            std::to_string(len) + " exceeds page size " +
+            std::to_string(kPageSize) + " (page " + std::to_string(id) + ")");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    // 与 apply_bytes 共用 acquire_locked：页不在缓存时从 PageStore 载入。
+    // 载入本身不改页（不 mark_dirty），所以这里不会凭空制造脏页。
+    Result<Page*> got = acquire_locked(id);
+    if (!got.ok()) return Result<std::vector<std::byte>>::Err(got.error());
+    const Page& p = *got.value();
+    std::vector<std::byte> out(p.data.begin() + offset,
+                               p.data.begin() + offset + len);
+    return Result<std::vector<std::byte>>::Ok(std::move(out));
+}
+
 Result<Lsn> BufferPool::page_lsn(PageId id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = pages_.find(id);
