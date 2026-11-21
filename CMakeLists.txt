@@ -158,6 +158,7 @@ if(ENABLE_BENCH)
         bench/main.cpp
         bench/bench_workload.cpp
         bench/bench_recovery.cpp
+        bench/bench_append.cpp
     )
     # 基准用 "bench/..." 形式包含自己的头文件，故把仓库根加入搜索路径
     target_include_directories(wal_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

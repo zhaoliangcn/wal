@@ -29,9 +29,12 @@ void usage() {
         "  latency      单更新事务的 commit 延迟分位\n"
         "  concurrency  多写者组提交（1/2/4 写者）\n"
         "  recovery     恢复耗时：WAL 总长 × 检查点位置\n"
+        "  append       append 热路径的锁开销（roadmap 2.2 评估；"
+        "不建事务、不 fsync）\n"
         "\n"
         "选项:\n"
-        "  --txns N     每组的事务数上限（默认 200；recovery 以它为规模基准推导）\n"
+        "  --txns N     每组的事务数上限（默认 200；recovery 以它为规模基准推导；\n"
+        "               append 场景只用它控制 E2 的事务数，E1 的样本量固定）\n"
         "  --budget MS  每个在线配置的测量时间上限，毫秒（默认 3000；0 = 不限）\n"
         "  --repeat N   每个配置重复轮数，取中位数（默认 3）\n"
         "  --dir PATH   数据目录（默认 bench_data）\n"
@@ -115,6 +118,8 @@ int main(int argc, char** argv) {
         walbench::run_concurrency(opt, txns);
     } else if (scenario == "recovery") {
         walbench::run_recovery(opt, txns);
+    } else if (scenario == "append") {
+        walbench::run_append(opt, txns);
     } else {
         std::fprintf(stderr, "wal_bench: 未知场景 %s（--help 查看可用场景）\n",
                      scenario.c_str());

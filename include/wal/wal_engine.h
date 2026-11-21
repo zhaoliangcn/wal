@@ -164,6 +164,16 @@ private:
     // 仅靠 coordinator_->running() 不够：running 只在 stop 之后才变 false，
     // 而 stop 之前的 append 会被之后的 reset 丢弃。
     std::atomic<bool> accepting_{false};
+    // 诊断开关（**仅供测量，roadmap 2.2 的评估**）：WAL_DIAG_NO_MAINT_GATE=1
+    // 时 append 跳过 maintenance_gate_ 的共享锁，用来量化「这把锁在热路径上
+    // 占多少」。不要在任何其它场合打开：
+    //   · 跳过之后，「检查 accepting_」与「分配 LSN + push」不再是一个原子段，
+    //     维护窗口（truncate / recover）期间调 append 可能拿到随后被丢弃的
+    //     LSN —— 正是这把锁要防的假持久化。
+    //   · 只有「单线程、测量期间不发生 truncate/recover」的基准是安全的。
+    // 构造时读一次（与 WAL_READ_UNBUFFERED 同口径）：运行期翻转没有意义，
+    // 一个进程只能对应一种测量口径。启用时在 stderr 报警。
+    bool diag_skip_maint_gate_{false};
 };
 
 }  // namespace wal

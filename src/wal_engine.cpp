@@ -2,7 +2,10 @@
 #include "wal/wal_engine.h"
 #include "wal/txn_registry.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <thread>
 
 // 线程局部的「恢复写者」标记。只有持 RecoveryWriterScope 的那个线程能
@@ -10,6 +13,25 @@
 // 一起被放行，守卫就白设了。
 namespace {
 thread_local int tls_recovery_writer = 0;
+
+// 诊断开关（仅供测量，见 wal_engine.h 的 diag_skip_maint_gate_）。
+// Windows 上 std::getenv 会触发 MSVC 的弃用告警，故走 getenv_s。
+bool env_set(const char* name) {
+    char buf[16] = {0};
+    size_t len = 0;
+#if defined(_MSC_VER)
+    if (getenv_s(&len, buf, sizeof(buf), name) != 0) return false;
+#else
+    const char* v = std::getenv(name);
+    if (v != nullptr) {
+        std::snprintf(buf, sizeof(buf), "%s", v);
+        len = std::strlen(buf);
+    }
+#endif
+    if (len == 0 || buf[0] == '\0') return false;
+    // 与工程其它开关一致：只认 "0"/"false" 为假，其余视为真。
+    return !(std::strcmp(buf, "0") == 0 || std::strcmp(buf, "false") == 0);
+}
 }  // namespace
 
 namespace wal {
@@ -21,7 +43,17 @@ void WalEngine::RecoveryWriterScope::exit() { --tls_recovery_writer; }
 WalEngine::WalEngine(WalOptions opts)
     : opts_(std::move(opts)),
       segments_(opts_.dir, opts_.segment_capacity),
-      registry_(new TxnRegistry()) {}
+      registry_(new TxnRegistry()) {
+    diag_skip_maint_gate_ = env_set("WAL_DIAG_NO_MAINT_GATE");
+    if (diag_skip_maint_gate_) {
+        // 喊出来：这是一个会破坏维护窗口语义的开关，不该被误当成优化选项。
+        std::fprintf(stderr,
+                     "WARN WAL_DIAG_NO_MAINT_GATE=1: append 跳过 "
+                     "maintenance_gate_ 共享锁（仅供测量，单线程 + 无 "
+                     "truncate/recover 才安全）\n");
+        std::fflush(stderr);
+    }
+}
 
 WalEngine::~WalEngine() {
     // FlushCoordinator 析构时停止刷盘线程和日志写入
@@ -89,7 +121,13 @@ Result<Lsn> WalEngine::append(RecordType type, uint64_t txn_id, Lsn prev_lsn,
     // 必须在**分配 LSN 之前**检查 accepting_：旧的检查只在 try_push 失败
     // 后看 running()，而 stop 之前的 append 能成功 push，之后被 start() 的
     // drain_all 丢弃 —— 调用方却已拿到 Ok(lsn)，记录从未持久化。
-    std::shared_lock<std::shared_mutex> maintenance(maintenance_gate_);
+    //
+    // optional：诊断开关 WAL_DIAG_NO_MAINT_GATE=1 时整段跳过（仅供测量锁的
+    // 开销，见 wal_engine.h 的成员说明）。默认路径多一次成员读与一次
+    // optional 的 engaged 检查，锁的获取/释放与原来完全一致——评估本身
+    // （§11.4）就是拿这条路径与跳过它的路径做 A/B。
+    std::optional<std::shared_lock<std::shared_mutex>> maintenance;
+    if (!diag_skip_maint_gate_) maintenance.emplace(maintenance_gate_);
     if (!accepting_.load(std::memory_order_acquire) ||
         !coordinator_->running()) {
         return Result<Lsn>::Err(

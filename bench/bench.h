@@ -1,11 +1,13 @@
 #pragma once
 // bench.h —— 基准场景入口
 //
-// 四个场景对应 design-c++17.md §11.3 要求的四类指标：
+// 五个场景对应 design-c++17.md §11.3 / §11.4 要求的指标：
 //   throughput   : 吞吐随「事务内记录数」与「页热度」变化
 //   latency      : 单条小事务的 commit 延迟分布（P50/P99）
 //   concurrency  : 多写者下组提交的摊销效果（txn/s vs 写者数）
 //   recovery     : 恢复耗时随 WAL 长度与「最后一次检查点之后的日志量」变化
+//   append       : append 热路径的锁开销（§11.4；不建事务、不 fsync，
+//                  靠诊断开关做 A/B，**不进 run_all**——它每次都会打警告）
 //
 // 每个场景都自己建目录、自己收尾；失败直接以非零码退出，不吞错误。
 #include <cstdint>
@@ -41,6 +43,9 @@ void run_throughput(const CommonOptions& opt, size_t txns);
 void run_latency(const CommonOptions& opt, size_t txns);
 void run_concurrency(const CommonOptions& opt, size_t txns);
 void run_recovery(const CommonOptions& opt, size_t txns);
+// append 热路径的锁开销（roadmap 2.2 的评估）。txns 在本场景折算成
+// txns*512 条 append —— 它不建事务、不 fsync，与其它场景的口径不同。
+void run_append(const CommonOptions& opt, size_t txns);
 
 // 按顺序跑全部场景（共用一个数据目录根，每场景内部再分目录）。
 void run_all(const CommonOptions& opt, size_t txns);
