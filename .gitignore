@@ -24,3 +24,7 @@ data/
 *.tmp
 *.orig
 *.rej
+
+# ---- 本地工具工作目录（非仓库内容）----
+.atomcode/
+.workbuddy/
