@@ -120,13 +120,15 @@ public:
     // 作用域生效期间也会被放行，守卫就形同虚设 —— 那正是它要防的事。
     class RecoveryWriterScope {
     public:
-        explicit RecoveryWriterScope(WalEngine& w) : w_(w) { enter(); }
+        // 参数只用于表明调用点与哪个引擎相关；enter/exit 都是 static，
+        // 状态在 TLS 里，不需要持有引擎引用（留着会触发
+        // -Wunused-private-field）。
+        explicit RecoveryWriterScope(WalEngine&) { enter(); }
         ~RecoveryWriterScope() { exit(); }
         RecoveryWriterScope(const RecoveryWriterScope&) = delete;
         RecoveryWriterScope& operator=(const RecoveryWriterScope&) = delete;
 
     private:
-        WalEngine& w_;
         static void enter();
         static void exit();
     };
