@@ -163,6 +163,11 @@ add_test(NAME shipper COMMAND wal_shipper_test ship_data)
 add_executable(wal_soak_test tests/soak_test.cpp)
 target_link_libraries(wal_soak_test PRIVATE wal)
 
+# soak 的**判据本身**也要被测：归因逻辑（引擎慢 / 机器慢）一旦写错，CI 要么
+# 把机器抖动当缺陷红着复跑、要么把真回退静默放过，两种都不会报错。这个目标
+# 只跑纯计算，不需要引擎、不需要 /proc，毫秒级。
+add_executable(wal_soak_verdict_test tests/soak_verdict_test.cpp)
+
 # 恢复路径确定性模糊测试。可用环境变量 WAL_FUZZ_SEED 重放失败用例
 add_executable(wal_fuzz_test tests/fuzz_test.cpp)
 target_link_libraries(wal_fuzz_test PRIVATE wal)
@@ -203,6 +208,8 @@ add_test(NAME bgthread COMMAND wal_bgthread_test)
 add_test(NAME cvprobe  COMMAND wal_cvworker_probe 200)
 add_test(NAME retention COMMAND wal_retention_test)
 add_test(NAME fuzz     COMMAND wal_fuzz_test 20240617 120 24)
+# soak 判据的归因表：不依赖引擎，秒级，失败信息直接指明是哪一行用例
+add_test(NAME soakverdict COMMAND wal_soak_verdict_test)
 # 长稳压测的短跑：判据见 tests/soak_test.cpp 文件头。20s 是刻意选的——
 # 短到能进 CI，长到足以让段滚动、回收与检查点各发生几十次。
 add_test(NAME soak     COMMAND wal_soak_test soak_data 20 ckpt_ms=1500 reclaim_ms=700)
@@ -223,7 +230,8 @@ if(ENABLE_ASAN AND MSVC)
             wal_analysis_test wal_buffer_pool_test wal_redo_test
             wal_txn_test wal_ckpt_test wal_lock_test wal_segindex_test
             wal_bgthread_test wal_cvworker_probe wal_retention_test
-            wal_shipper_test wal_fuzz_test wal_soak_test)
+            wal_shipper_test wal_fuzz_test wal_soak_test
+            wal_soak_verdict_test)
         if(ENABLE_BENCH)
             list(APPEND _wal_test_targets wal_bench)
         endif()

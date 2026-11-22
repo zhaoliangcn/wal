@@ -46,10 +46,12 @@
 // **C. 吞吐判据还有第二个分母：机器给了多少 CPU。** 同一份二进制、同样的
 // 参数，本机连跑 11 次落在 0.97–1.06，而共享 CI runner 上出现过 0.63——
 // 引擎没动，机器动了。所以每窗口同时记录「进程 CPU / 他人占用 / 宿主 steal
-// / cgroup 限流 / iowait」，判据失败时先问一句：尾段的 CPU 是不是被拿走了？
-// 能指出是谁拿走的（他人进程、虚拟化层、配额），降级为告警并打印证据；
-// 指不出来（CPU 没少，或少了却没人占用），仍然判失败——那是引擎或调度问题。
-// 这样既不拿环境波动误杀，也不把真实回退放过。
+// / cgroup 限流」，判据失败时先问一句：尾段的 CPU 是不是被拿走了？
+// 判据要求损失被**解释满**——他人进程与 steal 的增量加起来 ≥ 损失的 80%，
+// 或者进程被配额按住；解释满了是机器慢，降级为告警并打印证据，解释不满
+// （CPU 没少，或少了却没人占用）仍判失败，那是引擎自己的问题。
+// 全机 iowait **只打印、不判**：它是整机口径，邻居的磁盘负载同样抬高它。
+// 这套归因逻辑在 tests/soak_verdict.h，由 soak_verdict_test 表驱动锁住。
 //
 // 用法：
 //   wal_soak_test <data_dir> [seconds] [key=value ...]
@@ -77,6 +79,9 @@
 #include "wal/retention.h"
 #include "wal/transaction.h"
 #include "wal/wal_engine.h"
+
+// 判据的归因逻辑（纯函数，表驱动测试见 soak_verdict_test.cpp）
+#include "soak_verdict.h"
 #include "wal/wal_shipper.h"
 
 #if defined(_WIN32)
@@ -233,16 +238,19 @@ struct ResSample {
     // 20s 的短跑在共享 CI runner 上会把后者的波动记到前者账上——同一个
     // 二进制、同样的参数，本机 11 次跑出 0.97–1.06，而 CI 上出现过 0.63。
     // 只要不测「拿到了多少 CPU」，判据就无法把「引擎变慢」和「机器变慢」
-    // 分开，只能红着等下一次复跑。故每窗口额外记四个量：
+    // 分开，只能红着等下一次复跑。故每窗口额外记五个量：
     //
-    //   cpu_ms     本进程消耗的 CPU（user+sys）——换算成「用了几个核」；
-    //   foreign_ms 全机忙但**不属于本进程**的 CPU——被别人拿走的证据；
-    //   steal_ms   宿主（虚拟化层）抢走的 CPU——CI runner 上最可能的一项；
-    //   throttle_ms cgroup v2 限流时长——配额把进程按住不放的证据。
+    //   cpu_ms      本进程消耗的 CPU（user+sys）——换算成「用了几个核」；
+    //   other_ms    全机忙、但既不属于本进程也不属于 steal 的 CPU；
+    //   steal_ms    宿主（虚拟化层）抢走的 CPU——CI runner 上最可能的一项；
+    //   throttle_ms cgroup v2 限流时长——配额把进程按住不放的证据；
+    //   iowait_ms   全机 iowait——**只用于展示**：它是整机口径，邻居的磁盘
+    //               负载同样会抬高它，拿它归因等于把别人的 I/O 记到我们账上。
     //
-    // 三者都是「不是引擎的错」的直接证据；缺了它们，判据要么误杀要么放水。
+    // 前三者同口径可加（cpu + other + steal ≈ 全机忙），所以能当证据用；
+    // 缺了它们，判据要么误杀要么放水。iowait 只能看，不能判。
     uint64_t cpu_ms{0};
-    uint64_t foreign_ms{0};
+    uint64_t other_ms{0};
     uint64_t steal_ms{0};
     uint64_t throttle_ms{0};
     uint64_t iowait_ms{0};
@@ -270,7 +278,14 @@ SystemCpu read_system_cpu() {
                         &user, &nice, &sys, &idle, &iowait, &irq, &softirq,
                         &steal) == 8) {
             const long hz = ::sysconf(_SC_CLK_TCK);
-            const uint64_t per = hz > 0 ? static_cast<uint64_t>(hz) : 100ull;
+            // 取不到 CLK_TCK 就整块放弃（ok 保持 false）：内核 HZ 有 100/250/
+            // 1000 三档，按 100 硬算会在 250Hz 上把毫秒值缩小 2.5 倍——那比
+            // 「没有主机侧指标」更糟，因为它看起来像有效数据。
+            if (hz <= 0) {
+                std::fclose(f);
+                return c;
+            }
+            const uint64_t per = static_cast<uint64_t>(hz);
             // 先累加 jiffies 再一次性换算：逐个 jiffy 取整会在大计数上累积误差。
             const auto ms = [per](uint64_t jiffies) {
                 return jiffies * 1000ull / per;
@@ -290,7 +305,7 @@ SystemCpu read_system_cpu() {
 }
 
 // cgroup v2 的 cpu.stat 路径：从 /proc/self/cgroup 取相对路径再拼。
-// 只在 Linux 上有意义；取不到就当 0（判据退化为只看 CPU/foreign）。
+// 只在 Linux 上有意义；取不到就当 0（判据退化为只看 CPU/other）。
 const std::string& cgroup_cpu_stat_path() {
     static const std::string path = [] {
         std::FILE* f = std::fopen("/proc/self/cgroup", "r");
@@ -379,9 +394,12 @@ ResSample sample_resources() {
         if (sc.ok) {
             r.steal_ms = sc.steal_ms;
             r.iowait_ms = sc.iowait_ms;
-            // foreign = 全机忙 - 我们自己的 CPU。它把「别的进程在跑」
-            // 和「宿主抢走」都算进来，正是我们要的证据。
-            r.foreign_ms = sc.busy_ms > r.cpu_ms ? sc.busy_ms - r.cpu_ms : 0;
+            // other = 全机忙 - 本进程 - steal。**必须减掉 steal**：
+            // /proc/stat 的 busy 已经把 steal 算在内，不减的话同一份 CPU 会
+            // 在「他人占用」和「宿主 steal」两列各记一次——三列不再可加，
+            // 而且 steal 一涨，判据就会误以为「别人在跑」而放过引擎回退。
+            const uint64_t used = r.cpu_ms + sc.steal_ms;
+            r.other_ms = sc.busy_ms > used ? sc.busy_ms - used : 0;
         }
         r.throttle_ms = read_cgroup_throttle_ms();
     }
@@ -477,10 +495,10 @@ struct Sample {
     uint64_t ckpt_ok{0}, ckpt_fail{0}, deleted{0};
     uint64_t shipped{0}, lag{0};
     uint64_t att{0}, locks{0};
-    // 机器侧供给（本窗口差值，不是累计值）：cpu/foreign/steal/iowait 已折算
+    // 机器侧供给（本窗口差值，不是累计值）：cpu/other/steal/iowait 已折算
     // 成「核」——1.0 表示窗口内平均占用一个满核；throttle_ms 是窗口内被
     // cgroup 限流的毫秒数。判据靠它们区分「引擎变慢」与「机器变慢」。
-    double cpu_cores{0}, foreign_cores{0}, steal_cores{0}, iowait_cores{0};
+    double cpu_cores{0}, other_cores{0}, steal_cores{0}, iowait_cores{0};
     double throttle_ms{0};
 };
 
@@ -498,7 +516,7 @@ public:
         std::fprintf(f_, "t_s,commits,aborts,txn_delta,tps,handles,"
                          "private_mib,wal_bytes,segments,ckpt_ok,ckpt_fail,"
                          "deleted,shipped,lag,att,locks,"
-                         "cpu_cores,foreign_cores,steal_cores,iowait_cores,"
+                         "cpu_cores,other_cores,steal_cores,iowait_cores,"
                          "throttle_ms\n");
         std::fflush(f_);
     }
@@ -531,7 +549,7 @@ public:
                      static_cast<unsigned long long>(s.lag),
                      static_cast<unsigned long long>(s.att),
                      static_cast<unsigned long long>(s.locks),
-                     s.cpu_cores, s.foreign_cores, s.steal_cores,
+                     s.cpu_cores, s.other_cores, s.steal_cores,
                      s.iowait_cores, s.throttle_ms);
         std::fflush(f_);
     }
@@ -764,6 +782,13 @@ double median_d(std::vector<double> v) {
     return v[v.size() / 2];
 }
 
+// 判据文案里「核」出现十几遍，统一两位小数，省得每处手写一遍 snprintf。
+std::string fmt_core(double v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "%.2f", v);
+    return b;
+}
+
 uint64_t wal_bytes_on_disk(const WalEngine& wal) {
     uint64_t sum = 0;
     for (const SegmentInfo& s : wal.segment_list()) sum += s.valid_bytes;
@@ -922,7 +947,7 @@ RunResult run_soak(const Options& o) {
             const auto t0 = std::chrono::steady_clock::now();
             auto next = t0 + std::chrono::milliseconds(o.window_ms);
             uint64_t prev_txns = 0;
-            uint64_t prev_cpu_ms = 0, prev_foreign_ms = 0, prev_steal_ms = 0,
+            uint64_t prev_cpu_ms = 0, prev_other_ms = 0, prev_steal_ms = 0,
                      prev_iowait_ms = 0, prev_throttle_ms = 0;
             while (!stop_sampler.load(std::memory_order_relaxed)) {
                 std::this_thread::sleep_until(next);
@@ -953,7 +978,7 @@ RunResult run_soak(const Options& o) {
                         return static_cast<double>(d) / win_ms;
                     };
                     s.cpu_cores = rate(delta(res.cpu_ms, prev_cpu_ms));
-                    s.foreign_cores = rate(delta(res.foreign_ms, prev_foreign_ms));
+                    s.other_cores = rate(delta(res.other_ms, prev_other_ms));
                     s.steal_cores = rate(delta(res.steal_ms, prev_steal_ms));
                     s.iowait_cores = rate(delta(res.iowait_ms, prev_iowait_ms));
                     s.throttle_ms = static_cast<double>(
@@ -982,7 +1007,7 @@ RunResult run_soak(const Options& o) {
                                  "[soak] t=%5.1fs commits=%llu tps=%llu "
                                  "handles=%llu private=%.1fMB segs=%llu "
                                  "ckpt=%llu/%llu deleted=%llu lag=%llu "
-                                 "cpu=%.2f核 foreign=%.2f throttle=%.0fms\n",
+                                 "cpu=%.2f核 other=%.2f throttle=%.0fms\n",
                                  s.t, static_cast<unsigned long long>(s.commits),
                                  static_cast<unsigned long long>(s.tps),
                                  static_cast<unsigned long long>(s.handles),
@@ -992,7 +1017,7 @@ RunResult run_soak(const Options& o) {
                                  static_cast<unsigned long long>(s.ckpt_fail),
                                  static_cast<unsigned long long>(s.deleted),
                                  static_cast<unsigned long long>(s.lag),
-                                 s.cpu_cores, s.foreign_cores, s.throttle_ms);
+                                 s.cpu_cores, s.other_cores, s.throttle_ms);
                 }
             }
         });
@@ -1266,8 +1291,8 @@ int main(int argc, char** argv) {
         const double ratio = h > 0 ? static_cast<double>(t) / h : 0.0;
 
         // 与 tps 同一批窗口的供给量：口径不一致的比较等于没比较。
-        std::vector<double> cpu_h, cpu_t, foreign_h, foreign_t, steal_h,
-            steal_t, io_h, io_t, thr_h, thr_t;
+        std::vector<double> cpu_h, cpu_t, other_h, other_t, steal_h, steal_t,
+            io_h, io_t, thr_h, thr_t;
         const size_t first = 2;   // 与上面 tps 丢掉前两个预热窗口保持一致
         for (size_t i = first; i < r.samples.size(); ++i) {
             const Sample& s = r.samples[i];
@@ -1276,65 +1301,90 @@ int main(int argc, char** argv) {
             const bool in_tail = k + third >= tps.size();
             if (!in_head && !in_tail) continue;
             (in_head ? cpu_h : cpu_t).push_back(s.cpu_cores);
-            (in_head ? foreign_h : foreign_t).push_back(s.foreign_cores);
+            (in_head ? other_h : other_t).push_back(s.other_cores);
             (in_head ? steal_h : steal_t).push_back(s.steal_cores);
             (in_head ? io_h : io_t).push_back(s.iowait_cores);
             (in_head ? thr_h : thr_t).push_back(s.throttle_ms);
         }
-        const double hc = median_d(cpu_h), tc = median_d(cpu_t);
-        const double hf = median_d(foreign_h), tf = median_d(foreign_t);
-        const double hs = median_d(steal_h), ts = median_d(steal_t);
-        const double hi = median_d(io_h), ti = median_d(io_t);
-        const double ht = median_d(thr_h), tt = median_d(thr_t);
+        soak_verdict::Supply sh, st;
+        sh.cpu_core = median_d(cpu_h);
+        st.cpu_core = median_d(cpu_t);
+        sh.other_core = median_d(other_h);
+        st.other_core = median_d(other_t);
+        sh.steal_core = median_d(steal_h);
+        st.steal_core = median_d(steal_t);
+        sh.throttle_ms = median_d(thr_h);
+        st.throttle_ms = median_d(thr_t);
+        sh.iowait_core = median_d(io_h);
+        st.iowait_core = median_d(io_t);
 
         // 供给量无论判据过不过都打印：绿色跑也要能看出「机器在变慢」。
+        // iowait 在这里只是给人看的——它是整机口径，不参与归因（见下面）。
         std::printf("[soak] 机器侧：进程 CPU %.2f → %.2f 核 | 他人占用 %.2f → "
                     "%.2f 核 | 宿主 steal %.2f → %.2f 核 | cgroup 限流 %.0f → "
-                    "%.0f ms/窗口 | iowait %.2f → %.2f 核\n",
-                    hc, tc, hf, tf, hs, ts, ht, tt, hi, ti);
+                    "%.0f ms/窗口 | 全机 iowait %.2f → %.2f 核（仅供展示）\n",
+                    sh.cpu_core, st.cpu_core, sh.other_core, st.other_core,
+                    sh.steal_core, st.steal_core, sh.throttle_ms, st.throttle_ms,
+                    sh.iowait_core, st.iowait_core);
 
-        // 判据只在「机器确实把 CPU 给了我们」时才成立。尾段吞吐掉了、同时
-        // 能指出 CPU 被谁拿走（他人进程 / 宿主 steal / cgroup 配额），那降的
-        // 是机器不是引擎——降级为告警，但必须把证据打出来，不允许静默放过。
-        // 反过来，CPU 没少而吞吐掉了 = 引擎变慢（真缺陷）；CPU 少了却没人
-        // 占用 = 线程根本没能被调度（也是真缺陷，且不是「机器慢」能解释的）。
-        const bool cpu_short = hc > 0.0 && tc < 0.85 * hc;
-        const bool io_stalled = ti > hi + 0.25;
-        const bool taken_elsewhere =
-            tf > hf + 0.5 * (hc > tc ? hc - tc : 0.0) ||   // 别的进程在跑
-            ts > hs + 0.5 ||                               // 宿主抢走
-            tt > ht + 50.0;                                // 配额限流
-        char buf[512];
-        if (ratio >= 0.70) {
-            std::snprintf(buf, sizeof(buf),
-                          "吞吐不衰减：首段中位数 %llu txn/s → 尾段 %llu txn/s "
-                          "= %.2f（判据 ≥ 0.70，%zu 个窗口）",
+        // 归因交给纯函数（tests/soak_verdict.h）：判据的正确性靠表驱动测试
+        // 锁住，而不是靠「跑一遍看看」。三种结局——通过 / 告警 / 失败。
+        soak_verdict::Evidence ev;
+        ev.tps_ratio = ratio;
+        ev.head = sh;
+        ev.tail = st;
+        ev.windows = tps.size();
+        const soak_verdict::Decision d = soak_verdict::decide(ev);
+
+        char buf[640];
+        const auto txn_ratio_prefix = "吞吐不衰减：首段中位数 %llu txn/s → "
+                                      "尾段 %llu txn/s = %.2f（判据 ≥ 0.70，"
+                                      "%zu 个窗口）";
+        if (d.verdict == soak_verdict::Verdict::pass) {
+            std::snprintf(buf, sizeof(buf), txn_ratio_prefix,
                           static_cast<unsigned long long>(h),
                           static_cast<unsigned long long>(t), ratio, tps.size());
             verdict(true, buf);
-        } else if (cpu_short && taken_elsewhere && !io_stalled) {
-            char wbuf[512];
-            std::snprintf(wbuf, sizeof(wbuf),
-                          "吞吐不可比：首段 %llu → 尾段 %llu txn/s = %.2f，"
-                          "但尾段 CPU 供给从 %.2f 核降到 %.2f 核（他人 %.2f→%.2f、"
-                          "steal %.2f→%.2f、限流 %.0f→%.0f ms）——降的是机器，"
-                          "不是引擎，本次不判失败",
-                          static_cast<unsigned long long>(h),
-                          static_cast<unsigned long long>(t), ratio, hc, tc, hf,
-                          tf, hs, ts, ht, tt);
-            warning(wbuf);
-        } else {
-            const char* why =
-                !cpu_short
-                    ? "；CPU 供给未减少 → 引擎变慢"
-                    : (io_stalled ? "；iowait 上升 → 线程被 I/O 阻塞"
-                                  : "；CPU 减少但无人占用 → 线程未被调度");
+        } else if (d.verdict == soak_verdict::Verdict::warn) {
+            // 判据不成立，但证据指向被测对象之外：不计失败，但必须露出来。
             std::snprintf(buf, sizeof(buf),
-                          "吞吐不衰减：首段中位数 %llu txn/s → 尾段 %llu txn/s "
-                          "= %.2f（判据 ≥ 0.70，%zu 个窗口）%s",
+                          "吞吐不可比：首段 %llu → 尾段 %llu txn/s = %.2f，"
+                          "但尾段 CPU 供给从 %.2f 核降到 %.2f 核，其中他人进程 "
+                          "%+.2f 核、宿主 steal %+.2f 核、限流 %.0f → %.0f "
+                          "ms/窗口——降的是机器，不是引擎，本次不判失败",
                           static_cast<unsigned long long>(h),
-                          static_cast<unsigned long long>(t), ratio, tps.size(),
-                          why);
+                          static_cast<unsigned long long>(t), ratio,
+                          sh.cpu_core, st.cpu_core,
+                          st.other_core - sh.other_core,
+                          st.steal_core - sh.steal_core, sh.throttle_ms,
+                          st.throttle_ms);
+            warning(buf);
+        } else {
+            // 失败：按证据选原因，再拼上吞吐那条老文案。
+            std::string why;
+            if (d.reason == soak_verdict::Reason::engine_slower) {
+                why = "；CPU 供给未减少（" + fmt_core(sh.cpu_core) + " → " +
+                      fmt_core(st.cpu_core) +
+                      " 核）→ 引擎变慢（含引擎自己的 I/O 阻塞）";
+            } else {
+#if defined(_WIN32)
+                // Windows 没有主机侧指标：能说的是「CPU 少了」，不能说的是
+                // 「没人占用」——那句话需要 /proc/stat 才能成立。
+                why = "；CPU 供给从 " + fmt_core(sh.cpu_core) + " 降到 " +
+                      fmt_core(st.cpu_core) +
+                      " 核，但本平台没有主机侧指标，无法区分机器与引擎";
+#else
+                why = "；CPU 少了 " + fmt_core(sh.cpu_core - st.cpu_core) +
+                      " 核却只被他人/steal 解释掉 " +
+                      fmt_core(soak_verdict::explained_loss(ev)) +
+                      " 核 → 不是「机器慢」能解释的";
+#endif
+            }
+            char head[384];
+            std::snprintf(head, sizeof(head), txn_ratio_prefix,
+                          static_cast<unsigned long long>(h),
+                          static_cast<unsigned long long>(t), ratio, tps.size());
+            std::snprintf(buf, sizeof(buf), "%s%s", head, why.c_str());
             verdict(false, buf);
         }
     } else {
