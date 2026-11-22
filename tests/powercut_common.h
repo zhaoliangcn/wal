@@ -30,6 +30,7 @@
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -597,10 +598,22 @@ inline int run_one_child(const char* self_exe, const std::string& base,
                       spec_args(spec);
 #ifdef _WIN32
     cmd += " > nul 2>&1";
+    return std::system(cmd.c_str());
 #else
     cmd += " > /dev/null 2>&1";
+    const int status = std::system(cmd.c_str());
+    // POSIX 的 system() 返回的是 wait status，不是子进程退出码。
+    // 子进程 _exit(70) 在父进程看来是 17920（70 << 8）；若把它直接与
+    // kExitCrash 比较，每一次**预期断电**都会被判成「异常退出」，于是
+    // 断电点计数恒为 0、恢复校验一次都不跑。Windows CRT 的 system()
+    // 直接返回退出码，所以这个差异只在 POSIX 上暴露（CI 的断电模拟
+    // 只在 Windows 上跑，缺陷因此长期隐藏）。
+    if (status == -1) return -1;                  // fork/exec 未起来
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    // 被信号杀死的是真崩溃，保留「异常退出」语义（128+N 不等于 70）。
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return status;
 #endif
-    return std::system(cmd.c_str());
 }
 
 // 子进程入口的公共解析：argc/argv 来自 main。
