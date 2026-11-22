@@ -18,10 +18,10 @@ else()
     # 从零配置一个 clang-cl 构建就会踩到，故按编译器 ID 补上。
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         add_compile_options(-msse4.2)
-        # 测试里的 CHECK_MSG 宏把 std::string 直接传给 fprintf 的 `...`——
-        # 这是既有的变参误用（cl 容忍，clang 默认报错）。本仓库的 clang-cl
-        # 构建一直依赖这条抑制；根治需要改十几个文件的宏，单独立项处理。
-        add_compile_options(-Wno-non-pod-varargs)
+        # 注：这里曾需要 -Wno-non-pod-varargs，因为测试的 CHECK_MSG 宏把
+        # std::string 直接传给 fprintf 的 `...`（非平凡类型变参是 UB，
+        # clang 直接报错）。该宏已统一改为先落成 const char*
+        # （std::string(msg).c_str()），不再需要抑制。
     endif()
 endif()
 

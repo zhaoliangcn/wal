@@ -159,7 +159,8 @@ public:
     do {                                                         \
         if (!(cond)) {                                           \
             std::fprintf(stderr, "CHECK failed at %s:%d: %s (%s)\n", \
-                         __FILE__, __LINE__, #cond, msg);        \
+                         __FILE__, __LINE__, #cond,               \
+                         std::string(msg).c_str());               \
             ++failures;                                          \
         }                                                        \
     } while (0)
