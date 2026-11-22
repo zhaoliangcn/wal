@@ -429,6 +429,13 @@ void test_real_uncommitted_undo(const std::string& base) {
                              encode_data_change(c));
     CHECK(upd.ok());
     CHECK(apply_change(*f.pool, c, upd.value(), /*undo_action=*/false).ok());
+    // 崩溃现场的前提是**日志已落盘**：append 只分配 LSN 并入队，不等待
+    // 持久化；而 analyze/scan 读的是段文件，看不到还在 ring 里的记录。
+    // 不显式 flush 就分析，ATT 里根本不会有 txn 777（探针实测：不 flush
+    // 时 scanned=3/att=0，flush 后 scanned=5/att=1）。Windows 上写线程
+    // 抢先落盘会掩盖这个缺口，于是同一份测试在 Linux 上稳定失败——本质
+    // 是测试赌了异步刷盘的时序，而不是引擎行为差异。
+    CHECK(f.wal->flush(upd.value()).ok());
     const Lsn end = f.wal->next_lsn();
 
     const AnalysisResult an = analyze(*f.wal, 1, end);
