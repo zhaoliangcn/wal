@@ -18,6 +18,8 @@
 #include "wal/format.h"
 #include "wal/wal_engine.h"
 
+#include "intentional_leak.h"
+
 #ifdef FAULT_INJECTOR
 #include "wal/fault_injector.h"
 #endif
@@ -351,6 +353,7 @@ void test_crash_during_segment_roll(const std::string& base,
             const Status st = e.open();
             CHECK_MSG(st.ok(), ("阶段 2 应能打开: " + st.error()).c_str());
             if (!st.ok()) {
+                WAL_TEST_ALLOW_LEAK(engine.get());
                 engine.release();
                 return;
             }

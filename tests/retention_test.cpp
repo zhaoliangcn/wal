@@ -19,6 +19,8 @@
 #include "wal/transaction.h"
 #include "wal/wal_engine.h"
 
+#include "intentional_leak.h"
+
 using namespace wal;
 
 namespace {
@@ -644,6 +646,7 @@ void test_reclaim_then_aries_recovery(const std::string& base) {
 
         // ---- 事务 2：只 begin + update，故意不提交（模拟崩溃时仍在运行）
         auto* leak = new Transaction(wal, pool, 2, lm);
+        WAL_TEST_ALLOW_LEAK(leak);
         CHECK(leak->begin().ok());
         CHECK(leak->update(2, 0, "keep", 4, "LOST").ok());
         CHECK(pool.flush_dirty(wal).ok());

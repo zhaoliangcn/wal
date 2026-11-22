@@ -22,6 +22,8 @@
 #include <chrono>
 #include <thread>
 
+#include "intentional_leak.h"
+
 using namespace wal;
 
 namespace {
@@ -870,6 +872,7 @@ void test_checkpoint_records_running_txn(const std::string& base) {
         // 而且日志里已经出现 ABORT，恢复时本就无事可做 —— 断言会假通过。
         // 只有让对象连同其锁一起随进程一起消失，才是真正的崩溃现场。
         auto* b = new Transaction(wal, pool, t2.value(), lm);
+        WAL_TEST_ALLOW_LEAK(b);
         CHECK(b->begin().ok());
         CHECK(b->update(2, 0, "orig", 4, "LOST").ok());
 
@@ -1170,6 +1173,7 @@ void test_att_captured_after_checkpoint_begin(const std::string& base) {
 
         // 事务 1：只 begin，不提交 —— 检查点时它必须出现在 ATT 里
         auto* a = new Transaction(wal, pool, t1.value());
+        WAL_TEST_ALLOW_LEAK(a);
         CHECK(a->begin().ok());
         CHECK(a->update(1, 0, "orig", 4, "LIVE").ok());
 
@@ -1292,6 +1296,7 @@ void test_checkpoint_concurrent_with_transactions(const std::string& base) {
                         // 栈上/unique_ptr 持有的 Transaction 析构时会 abort，
                         // 那样测到的就是「运行时正常回滚」而不是「崩溃时仍未
                         // 提交」—— 后者才是 ATT 要负责的场景。
+                        WAL_TEST_ALLOW_LEAK(t.get());
                         t.release();
                         continue;
                     }
@@ -1419,6 +1424,7 @@ void test_recover_clears_txn_registry(const std::string& base) {
 
     // 事务 2：只 begin + update，故意不提交 → 崩溃时仍在运行
     auto* leak = new Transaction(wal, pool, crashed.value());
+    WAL_TEST_ALLOW_LEAK(leak);
     CHECK(leak->begin().ok());
     CHECK(leak->update(2, 0, "keep", 4, "LOST").ok());
     CHECK(pool.flush_dirty(wal).ok());
@@ -1516,6 +1522,7 @@ void test_two_engines_are_isolated(const std::string& base) {
 
     // A 的事务：只 begin + update，故意不提交 ⇒ 活跃
     auto* ta = new Transaction(wal_a, pool_a, a_txn.value());
+    WAL_TEST_ALLOW_LEAK(ta);
     CHECK(ta->begin().ok());
     CHECK(ta->update(1, 0, "aaaa", 4, "AAAA").ok());
     CHECK(pool_a.flush_dirty(wal_a).ok());
@@ -1664,6 +1671,7 @@ void test_recovery_rejects_concurrent_writes(const std::string& base) {
         const auto t2 = allocate_txn_id();
         CHECK(t2.ok());
         auto* leak = new Transaction(wal, pool, t2.value());
+        WAL_TEST_ALLOW_LEAK(leak);
         CHECK(leak->begin().ok());
         CHECK(leak->update(2, 0, "keep", 4, "LOST").ok());
         CHECK(pool.flush_dirty(wal).ok());

@@ -18,6 +18,8 @@
 #include "wal/manifest.h"
 #include "wal/wal_engine.h"
 
+#include "intentional_leak.h"
+
 using namespace wal;
 
 namespace {
@@ -1337,6 +1339,7 @@ void test_truncate_then_append_must_not_gap(const std::string& base) {
                       .c_str());
 
         if (hung) {
+            WAL_TEST_ALLOW_LEAK(engine.get());
             engine.release();   // 故意泄漏，见上
             return;
         }
@@ -1382,6 +1385,7 @@ void test_truncate_then_append_must_not_gap(const std::string& base) {
             const FlushOutcome fo = bounded_flush(e2, a.value(), 5000);
             if (!fo.done) {
                 CHECK_MSG(false, "重开后 flush 挂住了（同样指向 LSN 空洞）");
+                WAL_TEST_ALLOW_LEAK(engine2.get());
                 engine2.release();   // 故意泄漏，见上
                 return;
             }

@@ -23,6 +23,8 @@
 #include "wal/transaction.h"
 #include "wal/txn_registry.h"
 
+#include "intentional_leak.h"
+
 using namespace wal;
 
 namespace {
@@ -808,6 +810,7 @@ const auto t = allocate_txn_id();
                         BufferPoolOptions{16});
         // 故意泄漏：模拟事务还活跃着引擎就被销毁
         auto* a = new Transaction(*w, pool, t.value());
+        WAL_TEST_ALLOW_LEAK(a);
         CHECK(a->begin().ok());
         CHECK_MSG(w->txn_registry().size() == 1, "begin 后表里应有 1 条");
         CHECK_MSG(w->txn_registry().contains(t.value()), "事务应仍在表里");
