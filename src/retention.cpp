@@ -83,7 +83,10 @@ namespace {
 
 // 四个维度的合取。任一维度说「我还需要到这里」，就不能删到它之后。
 // 返回 kNullLsn 表示无法确定（= 什么都不删）。
-Result<Lsn> min_dimensions(WalEngine& wal, const RetentionRegistry& registry,
+//
+// 四个维度全部来自 registry / 检查点快照，不需要引擎本身——早先的
+// WalEngine& 参数从未被读过，留着只会触发 -Wunused-parameter。
+Result<Lsn> min_dimensions(const RetentionRegistry& registry,
                            const CheckpointData* last_ckpt,
                            bool include_checkpoint_record) {
     Lsn limit = kNullLsn;
@@ -158,14 +161,18 @@ Result<Lsn> compute_reclaim_lsn(WalEngine& wal,
     const Result<CheckpointData> ck = find_last_checkpoint(wal, wal.next_lsn(),
                                                           &found);
     if (!ck.ok()) return Result<Lsn>::Err(ck.error());
-    return min_dimensions(wal, registry, found ? &ck.value() : nullptr,
+    return min_dimensions(registry, found ? &ck.value() : nullptr,
                           /*include_checkpoint_record=*/false);
 }
 
 Result<Lsn> reclaim_protect_lsn(WalEngine& wal,
                                 const RetentionRegistry& registry,
                                 const CheckpointData* last_ckpt) {
-    return min_dimensions(wal, registry, last_ckpt,
+    // wal 保留在签名里：这是对外 API，调用方的语义是「对哪个引擎算保护
+    // 水位」，且将来若有引擎侧维度（如 shipper 的 durable 位置）会用到。
+    // 当前四个维度全部来自 registry 与检查点快照，故这里不读取它。
+    (void)wal;
+    return min_dimensions(registry, last_ckpt,
                           /*include_checkpoint_record=*/true);
 }
 
