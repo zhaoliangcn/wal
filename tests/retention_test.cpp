@@ -5,6 +5,7 @@
 //   2. 水位倒退必须被拒绝（否则截断水位提前，删掉消费者仍需要的日志）
 //   3. 不能删掉最后一条检查点所在的段（否则 recover 找不到检查点直接失败）
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <memory>
