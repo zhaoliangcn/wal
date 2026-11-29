@@ -14,19 +14,15 @@
 // 全量扫描虽正确但 O(整份日志)，且随日志增长越来越慢。
 #include <atomic>
 #include <chrono>
-#include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
-
-#include <functional>
-#include <map>
 
 #include "wal/analysis.h"
 #include "wal/buffer_pool.h"
