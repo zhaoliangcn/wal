@@ -32,6 +32,9 @@ void usage() {
                  "  wal_admin restore --set SET --dst DIR [--overwrite]\n"
                  "                    [--to-lsn N]\n"
                  "  wal_admin recover --dir DIR [--pages FILE]\n"
+                 "  wal_admin incremental --wal DIR --base SET --to INC\n"
+                 "  wal_admin restore-incremental --set INC --base SET --dst DIR\n"
+                 "                    [--overwrite]\n"
                  "  wal_admin archive --wal DIR --to ARCH [--max N] [--no-readback]\n"
                  "  wal_admin archive-verify --set ARCH\n"
                  "\n"
@@ -41,6 +44,10 @@ void usage() {
                  "           --to-lsn N      只保留 lsn < N 的记录（PITR；要求\n"
                  "                           N 晚于备份集的检查点，见 design 9.5）\n"
                  "  recover  在还原后的目录上跑一次完整恢复（试恢复，证明可用）\n"
+                 "  incremental     以 SET 为基线做增量：只拷基线末段及其后的 WAL\n"
+                 "                  （不含页，页由基线提供、redo 补齐）\n"
+                 "  restore-incremental  先把 SET 当基线落到 DIR，再把增量段覆盖进去\n"
+                 "                  （不跑 recover；用 recover 子命令试恢复）\n"
                  "  archive  把已封闭的段归档到 ARCH，并报告 kBackup 水位\n"
                  "           （ARCH 目录会加独占锁，不能并发两次归档）\n"
                  "  archive-verify 校验归档集：索引 CRC / 段 CRC / LSN 与段号连续性\n"
@@ -98,6 +105,65 @@ int cmd_backup(int argc, char** argv) {
     for (const std::string& w : rep.value().warnings) {
         std::printf("  warning: %s\n", w.c_str());
     }
+    return 0;
+}
+
+int cmd_incremental(int argc, char** argv) {
+    const char* wal = arg_value(argc, argv, "--wal");
+    const char* base = arg_value(argc, argv, "--base");
+    const char* to = arg_value(argc, argv, "--to");
+    if (!wal || !base || !to) {
+        usage();
+        return 2;
+    }
+    IncrementalOptions opts;
+    opts.source_dir = wal;
+    opts.base_set = base;
+    opts.dest_dir = to;
+    const Result<BackupReport> rep = backup_create_incremental(opts);
+    if (!rep.ok()) {
+        std::fprintf(stderr, "incremental backup failed: %s\n",
+                     rep.error().c_str());
+        return 1;
+    }
+    std::printf(
+        "incremental ok: %zu segments (%zu skipped as already in the base), "
+        "%llu records, %llu wal bytes\n"
+        "  end_lsn=%llu\n",
+        rep.value().segments, rep.value().segments_skipped,
+        static_cast<unsigned long long>(rep.value().records),
+        static_cast<unsigned long long>(rep.value().wal_bytes),
+        static_cast<unsigned long long>(rep.value().end_lsn));
+    for (const std::string& w : rep.value().warnings) {
+        std::printf("  warning: %s\n", w.c_str());
+    }
+    return 0;
+}
+
+int cmd_restore_incremental(int argc, char** argv) {
+    const char* set = arg_value(argc, argv, "--set");
+    const char* base = arg_value(argc, argv, "--base");
+    const char* dst = arg_value(argc, argv, "--dst");
+    if (!set || !base || !dst) {
+        usage();
+        return 2;
+    }
+    const Result<IncrementalRestoreReport> rep = backup_restore_incremental(
+        set, base, dst, has_flag(argc, argv, "--overwrite"));
+    if (!rep.ok()) {
+        std::fprintf(stderr, "restore-incremental failed: %s\n",
+                     rep.error().c_str());
+        return 1;
+    }
+    std::printf(
+        "restore-incremental ok: base_segments=%zu inc_segments=%zu "
+        "overwritten=%zu\n"
+        "  wal_bytes=%llu page_bytes=%llu -> %s\n",
+        rep.value().base_segments, rep.value().inc_segments,
+        rep.value().overwritten,
+        static_cast<unsigned long long>(rep.value().wal_bytes),
+        static_cast<unsigned long long>(rep.value().page_bytes),
+        rep.value().dir.c_str());
     return 0;
 }
 
@@ -295,6 +361,8 @@ int main(int argc, char** argv) {
     }
     const std::string cmd = argv[1];
     if (cmd == "backup") return cmd_backup(argc, argv);
+    if (cmd == "incremental") return cmd_incremental(argc, argv);
+    if (cmd == "restore-incremental") return cmd_restore_incremental(argc, argv);
     if (cmd == "verify") return cmd_verify(argc, argv);
     if (cmd == "restore") return cmd_restore(argc, argv);
     if (cmd == "recover") return cmd_recover(argc, argv);

@@ -202,6 +202,14 @@ add_executable(wal_online_backup_test tests/online_backup_test.cpp)
 target_link_libraries(wal_online_backup_test PRIVATE wal)
 add_test(NAME online_backup COMMAND wal_online_backup_test online_data)
 
+# 增量备份：只拷基线末段及其后的 WAL，页由基线提供、redo 补齐。
+# 判据是「基线+增量恢复后与最终影子逐字节一致」，并单独卡住「末段必须整段
+# 重拷」这条边界（只拷 base_last_seg+1 起的段会静默丢记录）。
+add_executable(wal_incremental_backup_test tests/incremental_backup_test.cpp)
+target_link_libraries(wal_incremental_backup_test PRIVATE wal)
+add_test(NAME incremental_backup
+         COMMAND wal_incremental_backup_test incremental_data)
+
 # 基准（不是测试，**不注册进 ctest**）。
 #
 # 为什么单独一个目标：基准要的是真实 fsync 与真实页文件，跑一遍是分钟级，
@@ -262,7 +270,7 @@ if(ENABLE_ASAN AND MSVC)
             wal_bgthread_test wal_cvworker_probe wal_retention_test
             wal_shipper_test wal_fuzz_test wal_soak_test
             wal_backup_test wal_admin wal_archive_test wal_pitr_test
-            wal_online_backup_test
+            wal_online_backup_test wal_incremental_backup_test
             wal_soak_verdict_test)
         if(ENABLE_BENCH)
             list(APPEND _wal_test_targets wal_bench)

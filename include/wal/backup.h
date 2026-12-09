@@ -91,13 +91,26 @@ struct BackupMeta {
     // 但它早到哪一刻无法确定（页格式不持久化 page_lsn），所以 PITR 一律
     // 拒绝「更早的目标」——不能证明安全就不能声称安全（见 M4 说明）。
     bool online{false};
+    // 增量集：本身不含页、也不保证含检查点，页与检查点都由基线提供。
+    // 因此 `restorable()` 对它必须返回 false —— 把增量集当全量恢复会得到
+    // 一个「零页 + 半截 WAL」的目录，而且是静默的。
+    bool incremental{false};
+    // 基线身份三元组。恢复时必须与基线 meta 逐项相等，否则拒绝：
+    // `base_end_lsn` + `base_last_seg_no` 定位「从哪续」，`base_page_crc32c`
+    // 确定「接在哪个页状态上」——两份 end_lsn 相同的基线可能有不同的页，
+    // 只有内容 CRC 能区分它们。
+    Lsn base_end_lsn{kNullLsn};
+    uint64_t base_last_seg_no{0};
+    uint64_t base_page_bytes{0};
+    uint32_t base_page_crc32c{0};
     uint64_t page_bytes{0};
     uint32_t page_crc32c{0};
     std::vector<BackupSegEntry> segments;
 
     // 结构上是否足以独立恢复（不看文件是否真的存在）。
     bool restorable() const {
-        return allow_without_pages == false && checkpoint_lsn != kNullLsn;
+        return incremental == false && allow_without_pages == false &&
+               checkpoint_lsn != kNullLsn;
     }
 };
 
@@ -112,6 +125,9 @@ struct BackupOptions {
 
 struct BackupReport {
     size_t segments{0};
+    // 增量备份：基线里已有、本次因此没有重拷的段数。用「省下的段数」而不是
+    // 「总段数」是为了让调用方能直接判断这次增量有没有意义（0 就是没有）。
+    size_t segments_skipped{0};
     uint64_t records{0};
     uint64_t wal_bytes{0};
     uint64_t page_bytes{0};
@@ -270,5 +286,81 @@ struct PitrReport {
 Result<PitrReport> backup_restore_to_lsn(const std::string& set_dir,
                                          const std::string& dest_dir,
                                          const PitrOptions& opts);
+
+// ---------------------------------------------------------------------------
+// M5：增量备份（只拷基线之后的 WAL 字节）
+// ---------------------------------------------------------------------------
+//
+// ## 为什么增量不需要拷页（这条是整个设计的支点）
+//
+// M4 已经把「用重放替代拷贝」这件事做成了：只要页**不晚于**目标，redo 就能
+// 把差额补上。增量备份正是同一个论断的另一个用法 —— 恢复时的页由**基线**
+// 提供，增量只补 `(base_end_lsn, new_end_lsn]` 的 WAL，重放自然扫到最新。
+// 所以增量集里没有 `pages.dat`，体积只与「新增的 WAL」成正比。
+//
+// 这不是「省一点空间」的优化，它换掉的是唯一无法验证的东西：如果增量也拷页，
+// 就会引入第二份「页状态早到哪一刻不可知」的副本，而两份页的先后关系**无法
+// 从磁盘上判定**（页格式不持久化 page_lsn，见 M4 说明）。不拷页就没有这个
+// 问题：整个增量链只有一份页，且它来自一个已经被 verify 过的全量备份集。
+//
+// ## 为什么第一段要重拷，而不是从 base_end_lsn 之后追加
+//
+// 基线时刻，末段被裁到当时的 `valid_bytes`；之后同一段又被写了更多记录。
+// 若增量只拷「段号 > base_last_seg_no」的段，`base_end_lsn` 之后、该段末尾
+// 之前的记录就永久丢失 —— 而且恢复会「成功」，只是数据缺失。所以增量的段
+// 范围是 **`[base_last_seg_no, ...]`，含首段，整段重拷**；恢复时它覆盖基线
+// 里的同名段（`copy_prefix` 会删除重建目标，不留旧尾巴）。
+//
+// 代价是每次增量多拷一个段（默认段容量上限 64MB，实际是小段）。这个代价是
+// 必需的，不是浪费：丢掉它换来的是静默数据缺失。
+//
+// ## 单层：基线必须是完整备份集
+//
+// 不支持「增量接增量」。理由不是实现难度，而是可验证性：每多一层，就多一份
+// 「这一层的页状态是什么」的推理，而这条链上任何一环出错都是静默的。需要
+// 更细的恢复点时，先 `backup_restore_incremental` 落到目录、再对它做一次
+// 全量备份当新基线 —— 那一步会重新建立一份有页、可独立恢复、可校验的基线。
+//
+// 同一基线可以产出多份增量（各自覆盖不同的后续区间），但恢复时**只能接一份**
+// （段范围重叠，接两份会互相覆盖）。这条约束由 `backup_restore_incremental`
+// 每次只接受一个 inc 集来保证。
+struct IncrementalOptions {
+    std::string source_dir;  // 含 *.wal 的目录（与被基线备份的目录同一份）
+    std::string base_set;    // 基线：完整备份集目录（含页面）
+    std::string dest_dir;    // 增量集根目录，必须不存在或为空
+};
+
+// 创建增量集。要求源目录**已停止写入**（DirLock，与离线备份同）。
+//
+// 拒绝的情形（每条都会明确报错，不静默降级）：
+//   · 基线不是完整备份集（没有页 / 没有检查点 / 本身是增量）
+//   · `base_last_seg_no` 不在源目录里（基线依赖的段已被回收）
+//   · 源目录段号不连续，或首段不等于 `base_last_seg_no`
+//   · 没有新记录（`end_lsn == base.end_lsn`）——空增量没有意义，应报出来
+Result<BackupReport> backup_create_incremental(const IncrementalOptions& opts);
+
+struct IncrementalRestoreReport {
+    std::string dir;
+    size_t base_segments{0};   // 从基线拷来的段
+    size_t inc_segments{0};    // 从增量拷来的段
+    size_t overwritten{0};     // 被增量覆盖的基线同名段（正常为 1）
+    uint64_t wal_bytes{0};
+    uint64_t page_bytes{0};
+};
+
+// 把「基线 + 增量」落成一个可直接 `open()` 的目录。
+//
+// 顺序：校验两个 meta 的三元组 → verify 基线 → verify 增量 → 拷基线（段 + 页）
+// → 拷增量段（覆盖同名）→ sync_dir。**不在这里跑 recover**，与 restore 的
+// 分工一致：物化一步，试恢复另一步。
+//
+// 三元组不匹配一律拒绝：那是「拿错了基线」，不是可以容错的情形 —— 接错基线
+// 得到的库会带着错误的数据且看起来完全正常。
+//
+// `allow_no_checkpoint` 之类不在参数里：增量不改变基线的可恢复性判定，
+// 基线能不能恢复，`backup_restore_incremental` 直接查基线 meta 说了算。
+Result<IncrementalRestoreReport> backup_restore_incremental(
+    const std::string& inc_set, const std::string& base_set,
+    const std::string& dest_dir, bool overwrite);
 
 }  // namespace wal

@@ -61,6 +61,26 @@ constexpr uint16_t kFlagNoPages = 1u << 1;
 // 由在线备份产出：页文件是在持写闸门时拷的，内容等于 end_lsn 那一刻。
 // 老版本读到这里只当未知位置位、不影响其它语义，所以不必升 version。
 constexpr uint16_t kFlagOnline = 1u << 2;
+// 增量集：头部之后紧跟一个扩展块（见 MetaExtIncremental）。**不扩 MetaHeader**
+// 是为了不改 version —— 改了会让所有既有备份集（包括全量）一起失配。老读者
+// 不认识这一位，会按「48 + n×40」算长度并与实际不符，直接报 size mismatch
+// 拒绝：这是响亮失败，不是静默误读。
+constexpr uint16_t kFlagIncremental = 1u << 3;
+
+// 基线身份三元组。`base_end_lsn` + `base_last_seg_no` 定位「从哪续」，
+// `base_page_crc32c` 确定「接在哪个页状态上」——两份 end_lsn 相同的基线可能
+// 有不同的页，只有内容 CRC 能把它们区分开。
+#pragma pack(push, 1)
+struct MetaExtIncremental {
+    uint64_t base_end_lsn;
+    uint64_t base_last_seg_no;
+    uint64_t base_page_bytes;
+    uint32_t base_page_crc32c;
+    uint32_t crc32c;  // 覆盖本结构前 28 字节
+};
+#pragma pack(pop)
+static_assert(sizeof(MetaExtIncremental) == 32, "inc ext must be 32 bytes");
+static_assert(offsetof(MetaExtIncremental, crc32c) == 28, "inc ext crc offset");
 
 bool all_zero(const std::byte* p, size_t n) {
     for (size_t i = 0; i < n; ++i) {
@@ -162,7 +182,8 @@ Status write_meta(const std::string& set_dir, const BackupMeta& meta) {
     h.flags = static_cast<uint16_t>(
         (meta.allow_no_checkpoint ? kFlagNoCheckpoint : 0u) |
         (meta.allow_without_pages ? kFlagNoPages : 0u) |
-        (meta.online ? kFlagOnline : 0u));
+        (meta.online ? kFlagOnline : 0u) |
+        (meta.incremental ? kFlagIncremental : 0u));
     h.end_lsn = meta.end_lsn;
     h.checkpoint_lsn = meta.checkpoint_lsn;
     h.page_bytes = meta.page_bytes;
@@ -170,10 +191,21 @@ Status write_meta(const std::string& set_dir, const BackupMeta& meta) {
     h.seg_count = static_cast<uint32_t>(meta.segments.size());
     h.crc32c = crc32c(&h, offsetof(MetaHeader, crc32c));
 
-    std::vector<std::byte> bytes(sizeof(MetaHeader) +
+    const size_t ext_size = meta.incremental ? sizeof(MetaExtIncremental) : 0;
+    std::vector<std::byte> bytes(sizeof(MetaHeader) + ext_size +
                                  meta.segments.size() * sizeof(BackupSegEntry));
     std::memcpy(bytes.data(), &h, sizeof(h));
     size_t off = sizeof(MetaHeader);
+    if (meta.incremental) {
+        MetaExtIncremental x{};
+        x.base_end_lsn = meta.base_end_lsn;
+        x.base_last_seg_no = meta.base_last_seg_no;
+        x.base_page_bytes = meta.base_page_bytes;
+        x.base_page_crc32c = meta.base_page_crc32c;
+        x.crc32c = crc32c(&x, offsetof(MetaExtIncremental, crc32c));
+        std::memcpy(bytes.data() + off, &x, sizeof(x));
+        off += sizeof(x);
+    }
     for (const BackupSegEntry& e : meta.segments) {
         BackupSegEntry copy = e;
         copy.entry_crc32c = crc32c(&copy, offsetof(BackupSegEntry, entry_crc32c));
@@ -237,15 +269,18 @@ Result<BackupMeta> read_meta(const std::string& set_dir) {
     if (h.crc32c != crc32c(&h, offsetof(MetaHeader, crc32c))) {
         return Result<BackupMeta>::Err("meta header CRC mismatch: " + path);
     }
-    const uint64_t expect = sizeof(MetaHeader) +
+    BackupMeta meta;
+    meta.incremental = (h.flags & kFlagIncremental) != 0;
+    const uint64_t ext_size = meta.incremental ? sizeof(MetaExtIncremental) : 0;
+    const uint64_t expect = sizeof(MetaHeader) + ext_size +
                             static_cast<uint64_t>(h.seg_count) *
                                 sizeof(BackupSegEntry);
     if (raw.value().size() != expect) {
-        return Result<BackupMeta>::Err("meta size mismatch (seg_count=" +
-                                       std::to_string(h.seg_count) + "): " + path);
+        return Result<BackupMeta>::Err(
+            "meta size mismatch (seg_count=" + std::to_string(h.seg_count) +
+            ", incremental=" + (meta.incremental ? "1" : "0") + "): " + path);
     }
 
-    BackupMeta meta;
     meta.end_lsn = h.end_lsn;
     meta.checkpoint_lsn = h.checkpoint_lsn;
     meta.allow_no_checkpoint = (h.flags & kFlagNoCheckpoint) != 0;
@@ -253,11 +288,27 @@ Result<BackupMeta> read_meta(const std::string& set_dir) {
     meta.online = (h.flags & kFlagOnline) != 0;
     meta.page_bytes = h.page_bytes;
     meta.page_crc32c = h.page_crc32c;
+
+    size_t seg_off = sizeof(MetaHeader);
+    if (meta.incremental) {
+        MetaExtIncremental x{};
+        std::memcpy(&x, raw.value().data() + seg_off, sizeof(x));
+        if (x.crc32c != crc32c(&x, offsetof(MetaExtIncremental, crc32c))) {
+            return Result<BackupMeta>::Err("meta incremental-ext CRC mismatch: " +
+                                           path);
+        }
+        meta.base_end_lsn = x.base_end_lsn;
+        meta.base_last_seg_no = x.base_last_seg_no;
+        meta.base_page_bytes = x.base_page_bytes;
+        meta.base_page_crc32c = x.base_page_crc32c;
+        seg_off += sizeof(x);
+    }
+
     meta.segments.reserve(h.seg_count);
     for (uint32_t i = 0; i < h.seg_count; ++i) {
         BackupSegEntry e{};
         std::memcpy(&e,
-                    raw.value().data() + sizeof(MetaHeader) +
+                    raw.value().data() + seg_off +
                         static_cast<size_t>(i) * sizeof(BackupSegEntry),
                     sizeof(e));
         if (e.entry_crc32c != crc32c(&e, offsetof(BackupSegEntry, entry_crc32c))) {
@@ -375,6 +426,39 @@ Status verify_page_file(const std::string& path, VerifyReport* rep) {
 }
 
 // 读整份文件并算 CRC（页文件 / 段的整段校验共用）
+// 比较两个文件的 [0, n) 是否逐字节相同（分块，内存有界）。
+//
+// 用途只有一个：确认「基线末段」与「源目录同名段」同源。基线保存的是源段在
+// 备份时刻裁到 valid_bytes 的副本，源段之后只会在尾部增长，所以前者必须是
+// 后者的前缀。这条不成立就说明基线来自**另一个库**。
+bool same_prefix(const std::string& a, const std::string& b, uint64_t n) {
+    const int fa = io::open_rd(a.c_str());
+    if (fa < 0) return false;
+    const int fb = io::open_rd(b.c_str());
+    if (fb < 0) {
+        io::close(fa);
+        return false;
+    }
+    std::vector<std::byte> ba(kCopyChunk);
+    std::vector<std::byte> bb(kCopyChunk);
+    bool same = true;
+    uint64_t off = 0;
+    while (off < n && same) {
+        const size_t m =
+            static_cast<size_t>(std::min<uint64_t>(kCopyChunk, n - off));
+        if (!pread_exact(fa, off, ba.data(), m) ||
+            !pread_exact(fb, off, bb.data(), m)) {
+            same = false;
+            break;
+        }
+        if (std::memcmp(ba.data(), bb.data(), m) != 0) same = false;
+        off += m;
+    }
+    io::close(fa);
+    io::close(fb);
+    return same;
+}
+
 Status file_crc(const std::string& path, uint64_t limit, uint32_t* crc_out,
                 uint64_t* bytes_out) {
     const int fd = io::open_rd(path.c_str());
@@ -644,18 +728,41 @@ Result<VerifyReport> backup_verify(const std::string& set_dir) {
             "meta checkpoint_lsn (" + std::to_string(meta.checkpoint_lsn) +
             ") != max CHECKPOINT_END (" + std::to_string(max_ckpt) + ")");
     }
-    if (meta.checkpoint_lsn == kNullLsn && !meta.allow_no_checkpoint) {
+    if (meta.incremental) {
+        // 自洽性：段范围必须真的从基线末段开始。这条是「接错基线」在集合
+        // 内部的最后一道防线——恢复端还会用基线 meta 再验一次三元组。
+        if (meta.segments.front().seg_no != meta.base_last_seg_no) {
+            return Result<VerifyReport>::Err(
+                "incremental set starts at segment " +
+                std::to_string(meta.segments.front().seg_no) +
+                " but declares base last segment " +
+                std::to_string(meta.base_last_seg_no));
+        }
+        if (meta.end_lsn <= meta.base_end_lsn) {
+            return Result<VerifyReport>::Err(
+                "incremental set end_lsn (" + std::to_string(meta.end_lsn) +
+                ") is not after base end_lsn (" +
+                std::to_string(meta.base_end_lsn) + ")");
+        }
+    }
+    // 增量集不要求自带检查点：检查点由基线提供，redo 从基线那个检查点起。
+    if (meta.checkpoint_lsn == kNullLsn && !meta.allow_no_checkpoint &&
+        !meta.incremental) {
         return Result<VerifyReport>::Err(
             "backup set has no checkpoint but does not declare allow_no_checkpoint");
     }
 
     if (meta.page_bytes == 0) {
-        if (!meta.allow_without_pages) {
+        if (meta.incremental) {
+            // 正常：增量的页由基线提供，不设 allow_without_pages —— 那一位的
+            // 语义是「刻意放弃页」，而增量是「页在别处」，两者不能混成一个标记。
+        } else if (!meta.allow_without_pages) {
             return Result<VerifyReport>::Err(
                 "backup set has no page file but does not declare allow_without_pages");
+        } else {
+            rep.warnings.push_back(
+                "backup set has no page file: not independently restorable");
         }
-        rep.warnings.push_back(
-            "backup set has no page file: not independently restorable");
     } else {
         const std::string page_path = set_dir + "/" + backup_page_filename();
         if (!file_exists(page_path)) {
@@ -679,8 +786,15 @@ Result<VerifyReport> backup_verify(const std::string& set_dir) {
     }
 
     if (!meta.restorable()) {
-        rep.warnings.push_back(
-            "backup set is not independently restorable (see allow_* flags)");
+        if (meta.incremental) {
+            rep.warnings.push_back(
+                "incremental set: restorable only together with its base set "
+                "(must cover up to end_lsn " + std::to_string(meta.base_end_lsn) +
+                ")");
+        } else {
+            rep.warnings.push_back(
+                "backup set is not independently restorable (see allow_* flags)");
+        }
     }
     return Result<VerifyReport>::Ok(rep);
 }
@@ -1022,6 +1136,362 @@ Result<BackupReport> backup_create_online(WalEngine& wal, BufferPool& pool,
     const Status st = write_meta(opts.dest_dir, meta);
     if (!st.ok()) return Result<BackupReport>::Err(st.error());
     return Result<BackupReport>::Ok(report);
+}
+
+
+Result<BackupReport> backup_create_incremental(const IncrementalOptions& opts) {
+    if (opts.source_dir.empty() || opts.base_set.empty() ||
+        opts.dest_dir.empty()) {
+        return Result<BackupReport>::Err(
+            "source_dir, base_set and dest_dir are required");
+    }
+    if (!file_exists(opts.source_dir)) {
+        return Result<BackupReport>::Err("source dir does not exist: " +
+                                         opts.source_dir);
+    }
+
+    // 基线必须是**完整**备份集：有页、有检查点、且本身不是增量。
+    const Result<BackupMeta> bm = read_meta(opts.base_set);
+    if (!bm.ok()) return Result<BackupReport>::Err("base set: " + bm.error());
+    const BackupMeta& base = bm.value();
+    if (base.incremental) {
+        return Result<BackupReport>::Err(
+            "base set is itself an incremental set; chaining increments is not "
+            "supported. Restore it into a directory and take a full backup there "
+            "first");
+    }
+    if (!base.restorable()) {
+        return Result<BackupReport>::Err(
+            "base set is not independently restorable (needs a checkpoint and a "
+            "page file): " + opts.base_set);
+    }
+    if (base.segments.empty()) {
+        return Result<BackupReport>::Err("base set has no segment entries");
+    }
+    if (base.segments.back().last_lsn != base.end_lsn) {
+        return Result<BackupReport>::Err(
+            "base set meta is inconsistent: last segment last_lsn (" +
+            std::to_string(base.segments.back().last_lsn) + ") != end_lsn (" +
+            std::to_string(base.end_lsn) + ")");
+    }
+    const uint64_t base_last_seg = base.segments.back().seg_no;
+
+    bool dest_exists = false;
+    std::string why;
+    if (!dir_is_empty(opts.dest_dir, &dest_exists, &why)) {
+        return Result<BackupReport>::Err("dest: " + why);
+    }
+
+    // 与离线全量备份同一口径：源目录独占锁，拒绝边写边备。
+    std::error_code ec;
+    std::string canonical;
+    try {
+        canonical = fs::canonical(opts.source_dir, ec).string();
+    } catch (const std::exception&) {
+        return Result<BackupReport>::Err("canonical path failed: " +
+                                         opts.source_dir);
+    }
+    if (ec) {
+        return Result<BackupReport>::Err("canonical path failed: " +
+                                         opts.source_dir);
+    }
+    std::string lock_reason;
+    std::unique_ptr<DirLock> lock = DirLock::acquire(canonical, &lock_reason);
+    if (!lock) {
+        return Result<BackupReport>::Err(
+            "source WAL is in use (close the engine before backup): " +
+            lock_reason);
+    }
+
+    const Result<std::vector<uint64_t>> segs = list_segments(opts.source_dir);
+    if (!segs.ok()) return Result<BackupReport>::Err(segs.error());
+    if (segs.value().empty()) {
+        return Result<BackupReport>::Err("no *.wal segment in " +
+                                         opts.source_dir);
+    }
+    for (size_t i = 1; i < segs.value().size(); ++i) {
+        if (segs.value()[i] != segs.value()[i - 1] + 1) {
+            return Result<BackupReport>::Err(
+                "segment number gap: " + std::to_string(segs.value()[i - 1]) +
+                " -> " + std::to_string(segs.value()[i]));
+        }
+    }
+    // 基线末段必须还在。它被回收了 = 基线依赖的 WAL 已不存在，增量接上去会
+    // 缺一截而**看不出来**（后续段号仍然是连续的）。这种情形只能重做全量。
+    const auto it = std::lower_bound(segs.value().begin(), segs.value().end(),
+                                     base_last_seg);
+    if (it == segs.value().end() || *it != base_last_seg) {
+        return Result<BackupReport>::Err(
+            "base last segment " + std::to_string(base_last_seg) +
+            " is no longer present in the source dir (reclaimed after the base "
+            "backup?); a new full backup is required");
+    }
+    // 基线末段必须与源目录同名段**逐字节同前缀**。
+    //
+    // 这是「接错库」唯一能检测的地方：段号连续、三元组各自自洽，都无法说明
+    // 两边是同一个数据库。两个都从段 0 开始、写入轮数相同的小库，段号会完全
+    // 对得上；恢复时把 A 的页和 B 的 WAL 拼起来，数据全错而且看起来正常。
+    {
+        const BackupSegEntry& be = base.segments.back();
+        const std::string base_seg =
+            seg_path(set_wal_dir(opts.base_set), be.seg_no);
+        // 文件缺失与「不是同一个库」必须报成两件事：前者是备份集坏了，
+        // 后者是调用方给错了基线。混成一条会让排查方向完全走偏。
+        if (!file_exists(base_seg)) {
+            return Result<BackupReport>::Err(
+                "base set is missing its last segment: " + base_seg);
+        }
+        if (!same_prefix(base_seg, seg_path(opts.source_dir, be.seg_no),
+                         be.bytes)) {
+            return Result<BackupReport>::Err(
+                "base last segment " + std::to_string(be.seg_no) +
+                " does not match the same segment in the source dir (first " +
+                std::to_string(be.bytes) +
+                " bytes differ): this base set belongs to a different database");
+        }
+    }
+    const size_t first_idx = static_cast<size_t>(it - segs.value().begin());
+
+    BackupMeta meta;
+    meta.incremental = true;
+    meta.base_end_lsn = base.end_lsn;
+    meta.base_last_seg_no = base_last_seg;
+    meta.base_page_bytes = base.page_bytes;
+    meta.base_page_crc32c = base.page_crc32c;
+    BackupReport report;
+    // 基线里已有、本次没重拷的段数（= 源目录中 base_last_seg 之前的段数）
+    report.segments_skipped = first_idx;
+
+    std::vector<SegmentScan> scans;
+    scans.reserve(segs.value().size() - first_idx);
+    for (size_t i = first_idx; i < segs.value().size(); ++i) {
+        const uint64_t seg = segs.value()[i];
+        SegmentScan s = scan_segment_ro(seg_path(opts.source_dir, seg), seg);
+        if (!s.error.empty()) return Result<BackupReport>::Err(s.error);
+        if (s.truncated_header) {
+            // 只有最新段可能是「建了文件没写段头」的残留（同全量备份）
+            if (i + 1 != segs.value().size()) {
+                return Result<BackupReport>::Err(
+                    "segment was never fully created but is not the newest: " +
+                    std::to_string(seg));
+            }
+            continue;
+        }
+        scans.push_back(s);
+    }
+    if (scans.empty()) {
+        return Result<BackupReport>::Err(
+            "no readable records after base end_lsn " +
+            std::to_string(base.end_lsn) + ": nothing to back up");
+    }
+
+    for (const SegmentScan& s : scans) {
+        meta.end_lsn = std::max(meta.end_lsn, s.last_lsn);
+        meta.checkpoint_lsn = std::max(meta.checkpoint_lsn, s.checkpoint_lsn);
+        report.records += s.records;
+    }
+    // 空增量：段在、但一条新记录都没有。产出这样一个集合只会让调用方以为
+    // 「备份成功」，而它没有增加任何可恢复性 —— 必须报出来。
+    if (meta.end_lsn <= base.end_lsn) {
+        return Result<BackupReport>::Err(
+            "no new records after base end_lsn " +
+            std::to_string(base.end_lsn) +
+            " (the base set already covers this WAL); nothing to back up");
+    }
+
+    const std::string wal_dir = set_wal_dir(opts.dest_dir);
+    fs::create_directories(wal_dir, ec);
+    if (ec) {
+        return Result<BackupReport>::Err("create dir failed: " + wal_dir + ": " +
+                                         ec.message());
+    }
+    Status st = sync_dir(opts.dest_dir);
+    if (!st.ok()) return Result<BackupReport>::Err(st.error());
+
+    // 段范围 = [base_last_seg, ...]，**含首段且整段重拷**。基线时刻该段被
+    // 裁到当时的 valid_bytes，之后又长长了；只拷「段号 > base_last_seg」会
+    // 丢掉 base_end_lsn 之后、该段末尾之前的记录，而恢复会「成功」。
+    for (const SegmentScan& s : scans) {
+        BackupSegEntry e{};
+        e.seg_no = s.seg_no;
+        e.first_lsn = s.first_lsn;
+        e.last_lsn = s.last_lsn;
+        const std::string dst = seg_path(wal_dir, s.seg_no);
+        st = copy_prefix(seg_path(opts.source_dir, s.seg_no), dst, s.valid_bytes,
+                         &e.crc32c, &e.bytes);
+        if (!st.ok()) return Result<BackupReport>::Err(st.error());
+        meta.segments.push_back(e);
+        report.segments++;
+        report.wal_bytes += e.bytes;
+    }
+    st = sync_dir(wal_dir);
+    if (!st.ok()) return Result<BackupReport>::Err(st.error());
+
+    report.end_lsn = meta.end_lsn;
+    report.checkpoint_lsn = meta.checkpoint_lsn;
+    // meta 最后写：它的存在即「段都已拷贝且 fsync」的证据（与全量同）
+    st = write_meta(opts.dest_dir, meta);
+    if (!st.ok()) return Result<BackupReport>::Err(st.error());
+    return Result<BackupReport>::Ok(report);
+}
+
+Result<IncrementalRestoreReport> backup_restore_incremental(
+    const std::string& inc_set, const std::string& base_set,
+    const std::string& dest_dir, bool overwrite) {
+    if (dest_dir.empty()) {
+        return Result<IncrementalRestoreReport>::Err("dest_dir is required");
+    }
+    const Result<BackupMeta> im = read_meta(inc_set);
+    if (!im.ok()) {
+        return Result<IncrementalRestoreReport>::Err("incremental set: " +
+                                                     im.error());
+    }
+    const BackupMeta& inc = im.value();
+    if (!inc.incremental) {
+        return Result<IncrementalRestoreReport>::Err(
+            "not an incremental set (use backup_restore for a full set): " +
+            inc_set);
+    }
+    const Result<BackupMeta> bm = read_meta(base_set);
+    if (!bm.ok()) {
+        return Result<IncrementalRestoreReport>::Err("base set: " + bm.error());
+    }
+    const BackupMeta& base = bm.value();
+    if (base.incremental) {
+        return Result<IncrementalRestoreReport>::Err(
+            "base set is itself an incremental set; chaining is not supported");
+    }
+    if (!base.restorable()) {
+        return Result<IncrementalRestoreReport>::Err(
+            "base set is not independently restorable: " + base_set);
+    }
+
+    // 三元组：这是「接错基线」唯一能被检测的地方。接错不会让恢复失败 ——
+    // 它会产出一个带着错误数据、看起来完全正常的库。
+    if (base.end_lsn != inc.base_end_lsn) {
+        return Result<IncrementalRestoreReport>::Err(
+            "base set end_lsn (" + std::to_string(base.end_lsn) +
+            ") != incremental base_end_lsn (" +
+            std::to_string(inc.base_end_lsn) + "): wrong base set");
+    }
+    const uint64_t base_last = base.segments.empty()
+                                   ? 0
+                                   : base.segments.back().seg_no;
+    if (base.segments.empty() || base_last != inc.base_last_seg_no) {
+        return Result<IncrementalRestoreReport>::Err(
+            "base set last segment (" + std::to_string(base_last) +
+            ") != incremental base_last_seg_no (" +
+            std::to_string(inc.base_last_seg_no) + "): wrong base set");
+    }
+    if (base.page_bytes != inc.base_page_bytes ||
+        base.page_crc32c != inc.base_page_crc32c) {
+        return Result<IncrementalRestoreReport>::Err(
+            "base set page file (" + std::to_string(base.page_bytes) +
+            " bytes, crc " + std::to_string(base.page_crc32c) +
+            ") != incremental baseline page (" +
+            std::to_string(inc.base_page_bytes) + " bytes, crc " +
+            std::to_string(inc.base_page_crc32c) + "): wrong base set");
+    }
+    if (inc.segments.empty() ||
+        inc.segments.front().seg_no != inc.base_last_seg_no) {
+        return Result<IncrementalRestoreReport>::Err(
+            "incremental set does not start at its declared base last segment");
+    }
+
+    // 两边都要完整校验：不校验就恢复等于把损坏扩散到一个看起来正常的目录。
+    const Result<VerifyReport> vb = backup_verify(base_set);
+    if (!vb.ok()) {
+        return Result<IncrementalRestoreReport>::Err(
+            "base set failed verification: " + vb.error());
+    }
+    const Result<VerifyReport> vi = backup_verify(inc_set);
+    if (!vi.ok()) {
+        return Result<IncrementalRestoreReport>::Err(
+            "incremental set failed verification: " + vi.error());
+    }
+
+    std::error_code ec;
+    const bool exists = fs::exists(dest_dir, ec);
+    if (ec) {
+        return Result<IncrementalRestoreReport>::Err("cannot stat " + dest_dir);
+    }
+    if (exists) {
+        bool still_exists = false;
+        std::string why;
+        if (!dir_is_empty(dest_dir, &still_exists, &why)) {
+            if (!overwrite) {
+                return Result<IncrementalRestoreReport>::Err("dest: " + why);
+            }
+            fs::remove_all(dest_dir, ec);
+            if (ec) {
+                return Result<IncrementalRestoreReport>::Err(
+                    "cannot clear " + dest_dir + ": " + ec.message());
+            }
+        }
+    }
+    fs::create_directories(dest_dir, ec);
+    if (ec) {
+        return Result<IncrementalRestoreReport>::Err(
+            "create dir failed: " + dest_dir + ": " + ec.message());
+    }
+
+    IncrementalRestoreReport rep;
+    rep.dir = dest_dir;
+
+    // 1. 基线：段 + 页
+    const std::string base_wal = set_wal_dir(base_set);
+    for (const BackupSegEntry& e : base.segments) {
+        uint32_t crc = 0;
+        uint64_t bytes = 0;
+        Status st = copy_prefix(seg_path(base_wal, e.seg_no),
+                                seg_path(dest_dir, e.seg_no), e.bytes, &crc,
+                                &bytes);
+        if (!st.ok()) return Result<IncrementalRestoreReport>::Err(st.error());
+        if (bytes != e.bytes || crc != e.crc32c) {
+            return Result<IncrementalRestoreReport>::Err(
+                "copied base segment changed: " + std::to_string(e.seg_no));
+        }
+        rep.base_segments++;
+        rep.wal_bytes += bytes;
+    }
+    if (base.page_bytes > 0) {
+        uint32_t crc = 0;
+        uint64_t bytes = 0;
+        Status st = copy_prefix(base_set + "/" + backup_page_filename(),
+                                dest_dir + "/" + backup_page_filename(),
+                                base.page_bytes, &crc, &bytes);
+        if (!st.ok()) return Result<IncrementalRestoreReport>::Err(st.error());
+        if (crc != base.page_crc32c) {
+            return Result<IncrementalRestoreReport>::Err(
+                "copied base page file changed");
+        }
+        rep.page_bytes = bytes;
+    }
+
+    // 2. 增量段覆盖同名基线段。copy_prefix 会删除重建目标，所以基线里那个
+    //    更短的旧版本不会留下尾巴 —— 这正是「末段必须整段重拷」能成立的原因。
+    const std::string inc_wal = set_wal_dir(inc_set);
+    for (const BackupSegEntry& e : inc.segments) {
+        const std::string dst = seg_path(dest_dir, e.seg_no);
+        const bool existed = file_exists(dst);
+        uint32_t crc = 0;
+        uint64_t bytes = 0;
+        Status st = copy_prefix(seg_path(inc_wal, e.seg_no), dst, e.bytes, &crc,
+                                &bytes);
+        if (!st.ok()) return Result<IncrementalRestoreReport>::Err(st.error());
+        if (bytes != e.bytes || crc != e.crc32c) {
+            return Result<IncrementalRestoreReport>::Err(
+                "copied incremental segment changed: " +
+                std::to_string(e.seg_no));
+        }
+        if (existed) rep.overwritten++;
+        rep.inc_segments++;
+        rep.wal_bytes += bytes;
+    }
+
+    const Status st = sync_dir(dest_dir);
+    if (!st.ok()) return Result<IncrementalRestoreReport>::Err(st.error());
+    return Result<IncrementalRestoreReport>::Ok(rep);
 }
 
 }  // namespace wal
