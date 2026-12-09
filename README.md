@@ -18,9 +18,10 @@
 | 恢复 | ARIES Analysis（ATT + 链校验）、Redo / Undo（CLR、DPT 接入）；链断裂时拒绝恢复；Undo 前校验「页当前值 == 待回滚记录的 after-image」，无锁事务误用（回滚会覆盖已提交值）在写 CLR 之前被拒；读路径为 32 KiB 块读 + Undo 链窗口预读（1024 条链的 pread 2064 → 5） |
 | 事务与页 | `Transaction`（先日志后页、commit 持久化、abort/CLR）、`BufferPool`（WAL-before-page、recLSN）、`LockManager`（严格 2PL） |
 | 检查点与保留 | ATT/DPT 落盘、四维截断、复制消费者 shipper |
-| 备份（离线） | `wal_admin backup / verify / restore / recover`：备份集 = WAL 段（裁到 `valid_bytes`）+ 页文件，不含 manifest/索引（缓存不是真相）；校验逐段字节 CRC + 记录 CRC + 页槽 CRC；恢复后影子模型逐字节一致且 `redo.applied > 0`。**不支持在线备份、归档、PITR** |
-| 验证 | 21 个 ctest 目标；故障注入；两进程逐事件断电模拟，三种注入模式（内容丢失 294 点 / 内容撕裂 473 点·显式损坏 0·staging 修复 633 页 / 目录项丢失 369 点）；doublewrite 页级自愈（写入放大 2.005×）；长稳压测（4 写线程 + 周期检查点 + 周期回收 + shipper，判据见 design §10.7）；Windows/Linux CI 矩阵 |
-| 未覆盖 | 真实断电验证、页文件 v2→v3 迁移工具、在线备份与归档工具（离线备份见下）、生产监控 |
+| 备份（离线） | `wal_admin backup / verify / restore / recover`：备份集 = WAL 段（裁到 `valid_bytes`）+ 页文件，不含 manifest/索引（缓存不是真相）；校验逐段字节 CRC + 记录 CRC + 页槽 CRC；恢复后影子模型逐字节一致且 `redo.applied > 0`。**不支持在线备份、PITR** |
+| 归档（按段） | `wal_admin archive / archive-verify`：`<arch>/index.bin`（append-only、逐条 CRC）+ `wal/<seg>.wal`；写入序 copy→fsync→rename→fsync(dir)→索引，崩溃只留孤儿（下次按 CRC adopt），不可能「索引有、文件没有」；归档完成推进 `kBackup` 水位，回收因此被约束在已归档段；判据是「只用归档段 + 页文件 recover 出边界影子」（`redo.applied=39`）。无压缩/加密，不保证独立可恢复 |
+| 验证 | 22 个 ctest 目标；故障注入；两进程逐事件断电模拟，三种注入模式（内容丢失 294 点 / 内容撕裂 473 点·显式损坏 0·staging 修复 633 页 / 目录项丢失 369 点）；doublewrite 页级自愈（写入放大 2.005×）；长稳压测（4 写线程 + 周期检查点 + 周期回收 + shipper，判据见 design §10.7）；Windows/Linux CI 矩阵 |
+| 未覆盖 | 真实断电验证、页文件 v2→v3 迁移工具、在线备份与 PITR、归档压缩/加密、生产监控 |
 
 详见 [`docs/design-c++17.md`](docs/design-c++17.md)（权威设计与实现状态）和 [`docs/roadmap.md`](docs/roadmap.md)（后续方向与优先级）。[`docs/design.md`](docs/design.md) 已废弃，请勿参考。
 

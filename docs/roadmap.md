@@ -333,7 +333,7 @@
 - **验收**：对 v1 测试目录迁移后，v2 引擎 open + recover 成功且数据一致。
 - **量级**：2–3 天（决策后）。
 
-### 3.4 备份 / 归档工具 `P2`（M1 已完成，M2–M4 待做）
+### 3.4 备份 / 归档工具 `P2`（M1、M2 已完成，M3–M4 待做）
 
 - **动机**：只有复制（shipper）没有冷备。检查点 + truncate 边界提供了
   一致性切割点，但「在线拷贝一份数据库目录」目前无工具；`kBackup` 水位
@@ -353,20 +353,30 @@
     后者排除「页文件已是最新、备份的 WAL 段根本没被用过」的假绿。
   - 已知边界：`DirLock` 只覆盖 WAL 目录，页文件在目录之外时会显式警告；
     尚未接入 `kBackup` 水位。
-- **M2 归档（2–4 天）**：按段冷存 `<seg>.wal` + append-only 索引，写入序
-  复用 `meta_test` 已建模的 `temp → fsync → rename → fsync(dir) → 索引`；
-  完成后 `advance(kBackup, 已归档最高 last_lsn + 1)`。压缩走 CMake 可选
-  （`WAL_HAVE_ZSTD`，缺依赖时 store-only），**加密单独立项**——本仓库零第三方
-  依赖，密钥管理与 nonce 唯一性都不是备份工具该顺手做的事。
+- **落地（M2，2026-12-09）**：`include/wal/archive.h`、`src/archive.cpp`、
+  `tests/archive_test.cpp`（ctest `archive`），实现见 design §9.4。要点：
+  - 布局：`<arch>/index.bin`（24B 头 + 52B 条目，逐条 CRC）+ `wal/<seg>.wal`。
+    `wal/` 本身是合法 WAL 目录，所以「装回目录再 recover」是可执行的判据。
+  - 写入序 `copy → fsync → rename → fsync(dir) → 索引 → fsync`：崩溃只会留下
+    「文件有、索引无」的孤儿（下次 adopt），不可能出现反向的永久缺段。
+  - 水位推进到**第一个未归档段的第一条 LSN**，逐段推进；即使本次零归档也
+    advance 一次，否则回收会被永久 blocked。
+  - 2–4 天的估计偏乐观但不荒诞：真正花时间的不是拷贝，而是水位语义、
+    孤儿/adopt 判定、以及「索引尾部残片不能直接 append」这个缺陷（§9.4.5）。
+  - 压缩仍走可选（`WAL_HAVE_ZSTD`，缺依赖时 store-only；索引已预留 `codec`
+    与 `raw_bytes`）；**加密单独立项**——零第三方依赖，密钥管理与 nonce
+    唯一性都不是归档工具该顺手做的事。
 - **M3 在线备份（3–5 天）**：不需要 flush barrier。`page_lsn` **不持久化**
   （`buffer_pool.h:86-90`），恢复是盲重放 + 等长幂等，所以页比 WAL 新或旧都
   安全；在线备份只需保证「不拷到撕裂页」（逐槽读 + CRC 校验 + 有界重试）。
   仍要与回收串行，或引入 registry 的一次性 lease。
 - **M4 PITR（2–3 天）**：`restore --to-lsn` 用现有 API 组合即可（拷到临时
   目录 → `truncate` → `recover`），零引擎改动。
-- **验收（M2 起）**：归档中断电 → 「索引说有、文件没有」的静默组合为零；
-  归档未完成时 `reclaim_segments` 必须 blocked；`restore --to-lsn` 后的数据
-  等于该 LSN 的影子。
+- **验收**：M2 已验——崩溃注入只产生孤儿、不产生缺段；每个被回收的段都在
+  索引里；只用归档段 + 页文件能恢复出边界影子（`redo.applied=39`）；缺文件 /
+  内容翻转 / 条目翻转 / 未知 codec 全部显式拒绝。M3/M4 的验收仍是
+  「归档未完成时 `reclaim_segments` 必须 blocked」与「`restore --to-lsn`
+  后的数据等于该 LSN 的影子」。
 
 ---
 
