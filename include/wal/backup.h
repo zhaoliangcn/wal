@@ -50,6 +50,11 @@
 
 namespace wal {
 
+// 在线备份需要引擎与页池的句柄；这里只前置声明，避免 backup.h 把引擎头文件
+// 拉进所有包含者（备份格式本身与引擎无关）。
+class WalEngine;
+class BufferPool;
+
 // 'B','A','K','1'（小端）
 constexpr uint32_t kBackupMagic = 0x314B4142u;
 constexpr uint16_t kBackupVersion = 1;
@@ -81,6 +86,11 @@ struct BackupMeta {
     // 能不能独立恢复，而不是靠调用方自觉。
     bool allow_no_checkpoint{false};
     bool allow_without_pages{false};
+    // 由在线备份（backup_create_online）产出：页文件是在**持写闸门**时
+    // 拷的，因此内容**不晚于 end_lsn**（可能更旧，差额由 redo 补齐）。
+    // 但它早到哪一刻无法确定（页格式不持久化 page_lsn），所以 PITR 一律
+    // 拒绝「更早的目标」——不能证明安全就不能声称安全（见 M4 说明）。
+    bool online{false};
     uint64_t page_bytes{0};
     uint32_t page_crc32c{0};
     std::vector<BackupSegEntry> segments;
@@ -157,5 +167,108 @@ Result<RestoreReport> backup_restore(const std::string& set_dir,
 
 // 读取并校验 meta（不含段文件内容）；供工具与测试单独使用。
 Result<BackupMeta> backup_read_meta(const std::string& set_dir);
+
+// ---------------------------------------------------------------------------
+// M3：在线备份（引擎不关闭）
+// ---------------------------------------------------------------------------
+//
+// 与 `backup_create` 的差别只有两处，但都影响正确性：
+//
+//   · 源目录由 `wal.dir()` 给出，**不取 DirLock**（引擎自己持着它）；
+//   · 页文件不是「随便什么时候拷都行」的。离线备份可以慢慢拷，因为源已经
+//     没有写者；在线备份必须保证拷到的页**不被同时改写**，否则拷到的是
+//     撕裂页 —— 尾块 CRC 会让 verify 报错（响亮失败，不会静默），但备份
+//     仍然白做。
+//
+// 做法是：`pool.flush_dirty(wal)` → 取 `append_gate` **独占** → 记录
+// `end_lsn = wal.next_lsn()` → `flush(end-1)` → 在当前目录上拷段与页 →
+// 放闸门。持闸门期间新事务的 `update/commit` 会阻塞，已 append 未 apply 的
+// 在途事务会先跑完，于是**没有页会在拷贝中途被改写**（这才是判据要的东西：
+// 不是「页等于 end_lsn」，而是「页不晚于 end_lsn 且不撕裂」）。
+//
+// `flush_dirty` 与 `flush(end-1)` 不是正确性前提：页比 WAL 旧由 redo 补齐
+// （盲重放 + 等长更新幂等）。它们只是把差额压小、并保证段文件里确实有
+// `<= end_lsn` 的字节（组提交可能还把它们留在 stripe 里）。
+//
+// ## 代价与边界（必须让调用方看到）
+//
+// · **写请求在拷贝期间被阻塞**，时长 ≈ 页文件 + 已封闭段的拷贝时间。这不是
+//   InnoDB 那种「拷贝期间仍可写」的实现，别当成它用。
+// · 不能在**已经持有写闸门的上下文**里调用（事务体内、检查点内），否则自己
+//   等自己。
+// · 调用方不得在另一线程同时调用 `pool.flush_dirty()`：那会绕过闸门写页。
+//   真发生了只会产出 CRC 不符的页（verify 显式失败），不会静默。
+// · 因为页停在 `end_lsn`，这种备份集**只能整份恢复**，不能 PITR 到更早的
+//   点；`backup_restore_to_lsn` 会按 meta 里的 online 标志拒绝。
+struct OnlineBackupOptions {
+    std::string dest_dir;   // 备份集根目录，必须不存在或为空
+    std::string page_file;  // 与 pool 使用**同一个**页文件；空 = 不备份页
+    bool allow_no_checkpoint{false};
+    bool allow_without_pages{false};
+};
+
+Result<BackupReport> backup_create_online(WalEngine& wal, BufferPool& pool,
+                                          const OnlineBackupOptions& opts);
+
+// ---------------------------------------------------------------------------
+// M4：恢复到指定 LSN（PITR）
+// ---------------------------------------------------------------------------
+//
+// ## 语义
+//
+// `to_lsn` 是**开区间上界**（与 `WalEngine::truncate` 一致）：保留所有
+// `lsn < to_lsn` 的记录，删掉 `lsn >= to_lsn` 的。恢复后的库等于
+// 「到 to_lsn 为止的所有已提交事务生效，to_lsn 处仍未提交的事务被回滚」。
+//
+// ## 一条不可验证的前提：页基线
+//
+// PITR = 页（基线）+ 重放到 to_lsn。**页必须不晚于 to_lsn**，否则重放
+// 只能往前加、不能倒退，页上已经有的、to_lsn 之后的改动会留下来 ——
+// 结果比要求的「更晚」，且看不出来。
+//
+// 这条前提**在磁盘上无法验证**：页格式刻意不持久化 page_lsn
+// （`buffer_pool.h:86-90`，reserved 恒 0），撕裂可以靠 CRC 发现，而
+// 「这一页是哪一刻的内容」没有留下任何证据。
+//
+// 所以本函数不猜，只用一条**可推导**的规则把风险关死：
+//
+//   `create_checkpoint()` 的最后一步是 `pool.flush_dirty(wal)`
+//   （`checkpoint.cpp:264-268`），即**检查点返回时页文件正好停在
+//   checkpoint_lsn 那个状态**；备份集记录了这个 LSN。
+//
+// 于是 `to_lsn > meta.checkpoint_lsn` 时，页基线（= checkpoint_lsn）
+// 严格早于目标，重放 `(checkpoint_lsn, to_lsn)` 必然得到 `to_lsn` 的状态。
+// 反过来 `to_lsn <= checkpoint_lsn` 一律拒绝 —— 那时页可能已经含有目标
+// 之后的改动，静默返回一个「比要求更新」的库正是本项目红线里的静默损坏。
+//
+// 代价是：PITR 只能落到**最后一个检查点之后**。更早的时间点需要更老的
+// 备份集（或用归档段重建），这是有意的取舍，不是缺口。
+struct PitrOptions {
+    Lsn to_lsn{kNullLsn};
+    bool overwrite{false};
+};
+
+struct PitrReport {
+    std::string dir;
+    Lsn requested_lsn{kNullLsn};
+    Lsn applied_until{kNullLsn};   // 截断后 WAL 里的最后一条记录（< to_lsn）
+    Lsn checkpoint_lsn{kNullLsn};  // 恢复将要使用的检查点
+    size_t segments{0};            // 截断后剩下的段数
+    size_t segments_dropped{0};
+    uint64_t wal_bytes{0};
+    uint64_t page_bytes{0};
+    std::vector<std::string> warnings;
+};
+
+// 把备份集还原到 to_lsn：verify → restore → open → truncate(to_lsn) → close。
+// **零引擎改动**：截断复用 `WalEngine::truncate`，它的段边界处理（截断点
+// 落在历史段时把该段变成当前段并裁尾）已经由 checkpoint/回收路径验证过。
+//
+// 不在这里跑 recover —— 与 restore 同样的分工：物化一步，试恢复另一步
+// （`wal_admin recover`）。这样「还原失败」与「还原成功但打不开」是两个
+// 不同的信号，而不是糊成一条。
+Result<PitrReport> backup_restore_to_lsn(const std::string& set_dir,
+                                         const std::string& dest_dir,
+                                         const PitrOptions& opts);
 
 }  // namespace wal

@@ -191,6 +191,17 @@ add_executable(wal_archive_test tests/archive_test.cpp)
 target_link_libraries(wal_archive_test PRIVATE wal)
 add_test(NAME archive COMMAND wal_archive_test archive_data)
 
+# PITR：恢复到指定 LSN。判据落到「该 LSN 时刻的影子逐字节一致」，
+# 含一条「目标落在事务中间 ⇒ 必须 undo」的用例。
+add_executable(wal_pitr_test tests/pitr_test.cpp)
+target_link_libraries(wal_pitr_test PRIVATE wal)
+add_test(NAME pitr COMMAND wal_pitr_test pitr_data)
+
+# 在线备份：边写边备。判据是「快照点精确」——恢复后等于 end_lsn 时刻的影子。
+add_executable(wal_online_backup_test tests/online_backup_test.cpp)
+target_link_libraries(wal_online_backup_test PRIVATE wal)
+add_test(NAME online_backup COMMAND wal_online_backup_test online_data)
+
 # 基准（不是测试，**不注册进 ctest**）。
 #
 # 为什么单独一个目标：基准要的是真实 fsync 与真实页文件，跑一遍是分钟级，
@@ -250,7 +261,8 @@ if(ENABLE_ASAN AND MSVC)
             wal_txn_test wal_ckpt_test wal_lock_test wal_segindex_test
             wal_bgthread_test wal_cvworker_probe wal_retention_test
             wal_shipper_test wal_fuzz_test wal_soak_test
-            wal_backup_test wal_admin wal_archive_test
+            wal_backup_test wal_admin wal_archive_test wal_pitr_test
+            wal_online_backup_test
             wal_soak_verdict_test)
         if(ENABLE_BENCH)
             list(APPEND _wal_test_targets wal_bench)

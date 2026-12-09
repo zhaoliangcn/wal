@@ -23,6 +23,8 @@
 #include "wal/format.h"
 #include "wal/segment_manager.h"
 #include "wal/segment_reader.h"
+#include "wal/txn_registry.h"
+#include "wal/wal_engine.h"
 #include "wal/wal_io.h"
 
 namespace wal {
@@ -56,6 +58,9 @@ static_assert(offsetof(BackupSegEntry, entry_crc32c) == 36, "seg entry crc offse
 
 constexpr uint16_t kFlagNoCheckpoint = 1u << 0;
 constexpr uint16_t kFlagNoPages = 1u << 1;
+// 由在线备份产出：页文件是在持写闸门时拷的，内容等于 end_lsn 那一刻。
+// 老版本读到这里只当未知位置位、不影响其它语义，所以不必升 version。
+constexpr uint16_t kFlagOnline = 1u << 2;
 
 bool all_zero(const std::byte* p, size_t n) {
     for (size_t i = 0; i < n; ++i) {
@@ -156,7 +161,8 @@ Status write_meta(const std::string& set_dir, const BackupMeta& meta) {
     h.version = kBackupVersion;
     h.flags = static_cast<uint16_t>(
         (meta.allow_no_checkpoint ? kFlagNoCheckpoint : 0u) |
-        (meta.allow_without_pages ? kFlagNoPages : 0u));
+        (meta.allow_without_pages ? kFlagNoPages : 0u) |
+        (meta.online ? kFlagOnline : 0u));
     h.end_lsn = meta.end_lsn;
     h.checkpoint_lsn = meta.checkpoint_lsn;
     h.page_bytes = meta.page_bytes;
@@ -244,6 +250,7 @@ Result<BackupMeta> read_meta(const std::string& set_dir) {
     meta.checkpoint_lsn = h.checkpoint_lsn;
     meta.allow_no_checkpoint = (h.flags & kFlagNoCheckpoint) != 0;
     meta.allow_without_pages = (h.flags & kFlagNoPages) != 0;
+    meta.online = (h.flags & kFlagOnline) != 0;
     meta.page_bytes = h.page_bytes;
     meta.page_crc32c = h.page_crc32c;
     meta.segments.reserve(h.seg_count);
@@ -756,6 +763,265 @@ Result<RestoreReport> backup_restore(const std::string& set_dir,
     Status st = sync_dir(dest_dir);
     if (!st.ok()) return Result<RestoreReport>::Err(st.error());
     return Result<RestoreReport>::Ok(rep);
+}
+
+Result<PitrReport> backup_restore_to_lsn(const std::string& set_dir,
+                                         const std::string& dest_dir,
+                                         const PitrOptions& opts) {
+    if (dest_dir.empty()) {
+        return Result<PitrReport>::Err("dest_dir is required");
+    }
+    if (opts.to_lsn == kNullLsn) {
+        return Result<PitrReport>::Err(
+            "to_lsn is required (0 is the null LSN, not a time point)");
+    }
+
+    auto meta_ret = read_meta(set_dir);
+    if (!meta_ret.ok()) return Result<PitrReport>::Err(meta_ret.error());
+    const BackupMeta& meta = meta_ret.value();
+    if (!meta.restorable()) {
+        return Result<PitrReport>::Err(
+            "refusing PITR on a set that is not independently restorable "
+            "(needs both a checkpoint and a page file)");
+    }
+
+    // 页基线：见头文件。`to_lsn <= checkpoint_lsn` 时页可能已含目标之后的
+    // 改动，重放只会往前加、不会倒退 —— 结果「比要求更新」且无法发现，
+    // 所以这不是「有点冒险」，而是必须拒绝。
+    if (opts.to_lsn <= meta.checkpoint_lsn) {
+        return Result<PitrReport>::Err(
+            "target LSN " + std::to_string(opts.to_lsn) +
+                " is not after the set's checkpoint at " +
+                std::to_string(meta.checkpoint_lsn) +
+                ": create_checkpoint() flushes dirty pages, so the page file is "
+                "exactly at that checkpoint and replay cannot undo anything newer. "
+                "PITR is only defined for targets after the last checkpoint");
+    }
+    // 在线备份的页是在持写闸门时拷的：内容不晚于 end_lsn，但**早到哪一刻
+    // 无法确定**（页格式不持久化 page_lsn）。不能证明 to_lsn >= 页状态，
+    // 就不能声称「恢复到 to_lsn」——所以一律拒绝，而不是碰运气。
+    if (meta.online && opts.to_lsn <= meta.end_lsn) {
+        return Result<PitrReport>::Err(
+            "this set was created by an online backup: its page file was copied "
+            "at the WAL end (" + std::to_string(meta.end_lsn) +
+                ") and its exact page state is not persisted, so a target at or "
+                "before that point cannot be guaranteed. Only a full restore is "
+                "possible from an online set");
+    }
+    // 超过 WAL 末尾会「成功」但静默返回比要求更旧的状态 —— 拒绝。
+    if (opts.to_lsn > meta.end_lsn + 1) {
+        return Result<PitrReport>::Err(
+            "target LSN " + std::to_string(opts.to_lsn) +
+                " is beyond the set's WAL end (" + std::to_string(meta.end_lsn) +
+                "); the set cannot reach that point");
+    }
+
+    // 先物化（内部含完整 verify），再截断。顺序不能反：截断是在还原后的
+    // 目录上做的，而 verify 必须看原始备份集。
+    auto rest = backup_restore(set_dir, dest_dir, opts.overwrite);
+    if (!rest.ok()) {
+        return Result<PitrReport>::Err("restore before truncate failed: " +
+                                       rest.error());
+    }
+
+    PitrReport rep;
+    rep.dir = dest_dir;
+    rep.requested_lsn = opts.to_lsn;
+    rep.checkpoint_lsn = meta.checkpoint_lsn;
+    rep.wal_bytes = rest.value().wal_bytes;
+    rep.page_bytes = rest.value().page_bytes;
+
+    {
+        // 零引擎改动：截断点落在历史段时，SegmentManager::truncate 会把该段
+        // 变成当前段并裁尾（segment_manager.cpp:500-540），这条路径已由
+        // checkpoint / 回收用例覆盖过，这里不另写一份截断逻辑。
+        WalEngine wal(WalOptions{dest_dir, 0});
+        const Status opened = wal.open();
+        if (!opened.ok()) {
+            return Result<PitrReport>::Err("open restored dir failed: " +
+                                           opened.error());
+        }
+        const Status st = wal.truncate(opts.to_lsn);
+        if (!st.ok()) {
+            return Result<PitrReport>::Err("truncate to " +
+                                           std::to_string(opts.to_lsn) +
+                                           " failed: " + st.error());
+        }
+        for (const SegmentInfo& s : wal.segment_list()) {
+            if (s.last_lsn != kNullLsn && s.last_lsn > rep.applied_until) {
+                rep.applied_until = s.last_lsn;
+            }
+            ++rep.segments;
+        }
+    }
+
+    // 截断必须真的发生了：残留记录 >= 目标说明截断逻辑失效，此时返回
+    // 「成功」就是把一个更晚的状态伪装成 PITR 结果。
+    if (rep.applied_until != kNullLsn && rep.applied_until >= opts.to_lsn) {
+        return Result<PitrReport>::Err(
+            "internal: WAL still contains a record at " +
+            std::to_string(rep.applied_until) + " >= target " +
+            std::to_string(opts.to_lsn) + " after truncate");
+    }
+    rep.segments_dropped = rest.value().segments > rep.segments
+                               ? rest.value().segments - rep.segments
+                               : 0;
+    if (opts.to_lsn == meta.end_lsn + 1) {
+        rep.warnings.push_back(
+            "target equals the set's WAL end; nothing was truncated "
+            "(this is a plain restore, not a point-in-time restore)");
+    }
+    return Result<PitrReport>::Ok(rep);
+}
+
+Result<BackupReport> backup_create_online(WalEngine& wal, BufferPool& pool,
+                                          const OnlineBackupOptions& opts) {
+    if (!wal.is_open()) {
+        return Result<BackupReport>::Err("backup_create_online: engine is not open");
+    }
+    if (opts.dest_dir.empty()) {
+        return Result<BackupReport>::Err("dest_dir is required");
+    }
+    bool dest_exists = false;
+    std::string why;
+    if (!dir_is_empty(opts.dest_dir, &dest_exists, &why)) {
+        return Result<BackupReport>::Err("dest: " + why);
+    }
+    if (opts.page_file.empty() && !opts.allow_without_pages) {
+        return Result<BackupReport>::Err(
+            "page_file is required for a restorable backup (otherwise every page "
+            "reads back as zero); pass allow_without_pages to skip it");
+    }
+    if (!opts.page_file.empty() && !file_exists(opts.page_file)) {
+        return Result<BackupReport>::Err("page file does not exist: " +
+                                         opts.page_file);
+    }
+
+    BackupMeta meta;
+    meta.allow_no_checkpoint = opts.allow_no_checkpoint;
+    meta.allow_without_pages = opts.allow_without_pages;
+    meta.online = true;
+    BackupReport report;
+    report.warnings.push_back(
+        "online backup holds the append gate while copying: writers are blocked "
+        "for the duration (page file + closed segments)");
+
+    // 1. 先把脏页刷干净。WAL-before-page 保证刷完之后每一页的内容都对应
+    //    已 durable 的记录，即 <= 当前 WAL 末尾。
+    {
+        const Result<FlushResult> fr = pool.flush_dirty(wal);
+        if (!fr.ok()) {
+            return Result<BackupReport>::Err("flush_dirty failed: " + fr.error());
+        }
+    }
+
+    // 段与页的拷贝全部在写闸门内完成：闸门独占期间没有新事务能 append/apply，
+    // 页内容因此与下面记下的 end_lsn 对齐。这是「在线」与「拷到撕裂页」
+    // 之间唯一可靠的隔断。
+    {
+        std::unique_lock<std::shared_mutex> gate(
+            wal.txn_registry().append_gate());
+
+        const Lsn end = wal.next_lsn();
+        if (end != kNullLsn && end > 1) {
+            // 组提交可能还没把最后几条记录写进段文件（它们在 stripe 里），
+            // 直接 pread 会读到「文件比 next_lsn 短」——扫描会当成 torn 尾，
+            // 备份就悄悄少了一截。先把 WAL 推到 end-1。
+            const Status st = wal.flush(end - 1);
+            if (!st.ok()) {
+                return Result<BackupReport>::Err("flush before copy failed: " +
+                                                 st.error());
+            }
+        }
+
+        std::vector<SegmentScan> scans;
+        std::vector<uint64_t> seg_nos;
+        for (const SegmentInfo& si : wal.segment_list()) {
+            if (si.valid_bytes <= kSegmentHeaderSize) continue;  // 刚建的空段
+            const SegmentScan sc =
+                scan_segment_ro(seg_path(wal.dir(), si.seg_no), si.seg_no);
+            if (!sc.error.empty()) return Result<BackupReport>::Err(sc.error);
+            if (sc.truncated_header) {
+                return Result<BackupReport>::Err(
+                    "online backup saw a segment without a header: " +
+                    std::to_string(si.seg_no));
+            }
+            // 引擎与扫描器对「同一段有多长」必须一致。不一致说明拷贝窗口内
+            // 文件被动过（或扫描器与引擎判据漂移）—— 此时拷出来的段长度
+            // 是多少都不再可信，只能失败。
+            if (sc.valid_bytes != si.valid_bytes) {
+                return Result<BackupReport>::Err(
+                    "segment " + std::to_string(si.seg_no) +
+                        " length changed during online backup (engine " +
+                        std::to_string(si.valid_bytes) + " vs scan " +
+                        std::to_string(sc.valid_bytes) + ")");
+            }
+            scans.push_back(sc);
+            seg_nos.push_back(si.seg_no);
+        }
+        if (scans.empty()) {
+            return Result<BackupReport>::Err(
+                "no non-empty segment to back up");
+        }
+        for (size_t i = 0; i < scans.size(); ++i) {
+            meta.end_lsn = std::max(meta.end_lsn, scans[i].last_lsn);
+            meta.checkpoint_lsn =
+                std::max(meta.checkpoint_lsn, scans[i].checkpoint_lsn);
+            report.records += scans[i].records;
+        }
+        if (meta.checkpoint_lsn == kNullLsn && !opts.allow_no_checkpoint) {
+            return Result<BackupReport>::Err(
+                "no decodable CHECKPOINT_END in WAL: recover() would refuse this "
+                "set. Take a checkpoint before backup, or pass allow_no_checkpoint");
+        }
+
+        std::error_code ec;
+        const std::string wal_dir = set_wal_dir(opts.dest_dir);
+        fs::create_directories(wal_dir, ec);
+        if (ec) {
+            return Result<BackupReport>::Err("create dir failed: " + wal_dir +
+                                             ": " + ec.message());
+        }
+        Status st = sync_dir(opts.dest_dir);
+        if (!st.ok()) return Result<BackupReport>::Err(st.error());
+
+        for (size_t i = 0; i < scans.size(); ++i) {
+            BackupSegEntry e{};
+            e.seg_no = scans[i].seg_no;
+            e.first_lsn = scans[i].first_lsn;
+            e.last_lsn = scans[i].last_lsn;
+            const std::string dst = seg_path(wal_dir, e.seg_no);
+            st = copy_prefix(seg_path(wal.dir(), e.seg_no), dst,
+                             scans[i].valid_bytes, &e.crc32c, &e.bytes);
+            if (!st.ok()) return Result<BackupReport>::Err(st.error());
+            meta.segments.push_back(e);
+            report.segments++;
+            report.wal_bytes += e.bytes;
+        }
+        st = sync_dir(wal_dir);
+        if (!st.ok()) return Result<BackupReport>::Err(st.error());
+
+        if (!opts.page_file.empty()) {
+            const uint64_t page_bytes = file_size_path(opts.page_file);
+            const std::string dst =
+                opts.dest_dir + "/" + backup_page_filename();
+            uint64_t copied = 0;
+            st = copy_prefix(opts.page_file, dst, page_bytes, &meta.page_crc32c,
+                             &copied);
+            if (!st.ok()) return Result<BackupReport>::Err(st.error());
+            meta.page_bytes = copied;
+            report.page_bytes = copied;
+            st = sync_dir(opts.dest_dir);
+            if (!st.ok()) return Result<BackupReport>::Err(st.error());
+        }
+    }  // 放闸门：写入恢复
+
+    report.end_lsn = meta.end_lsn;
+    report.checkpoint_lsn = meta.checkpoint_lsn;
+    // meta 最后写：它的存在即「段与页都已拷贝且 fsync」的证据（与离线同）
+    const Status st = write_meta(opts.dest_dir, meta);
+    if (!st.ok()) return Result<BackupReport>::Err(st.error());
+    return Result<BackupReport>::Ok(report);
 }
 
 }  // namespace wal

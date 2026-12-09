@@ -30,6 +30,7 @@ void usage() {
                  "                    [--allow-no-checkpoint] [--allow-no-pages]\n"
                  "  wal_admin verify  --set SET\n"
                  "  wal_admin restore --set SET --dst DIR [--overwrite]\n"
+                 "                    [--to-lsn N]\n"
                  "  wal_admin recover --dir DIR [--pages FILE]\n"
                  "  wal_admin archive --wal DIR --to ARCH [--max N] [--no-readback]\n"
                  "  wal_admin archive-verify --set ARCH\n"
@@ -37,10 +38,15 @@ void usage() {
                  "  backup   从已关闭的 WAL 目录创建备份集（源被占用会拒绝）\n"
                  "  verify   校验备份集：meta / 段 CRC / 记录 CRC / 页槽 CRC\n"
                  "  restore  先校验再把备份集还原成可直接 open() 的目录\n"
+                 "           --to-lsn N      只保留 lsn < N 的记录（PITR；要求\n"
+                 "                           N 晚于备份集的检查点，见 design 9.5）\n"
                  "  recover  在还原后的目录上跑一次完整恢复（试恢复，证明可用）\n"
                  "  archive  把已封闭的段归档到 ARCH，并报告 kBackup 水位\n"
                  "           （ARCH 目录会加独占锁，不能并发两次归档）\n"
                  "  archive-verify 校验归档集：索引 CRC / 段 CRC / LSN 与段号连续性\n"
+                 "\n"
+                 "  注意：在线备份没有 CLI 入口 —— backup_create_online() 需要已\n"
+                 "  打开的引擎句柄，外部进程给不出。本工具的 backup 是离线备份。\n"
                  "\n"
                  "  注意：CLI 的 archive 是**离线**归档。水位只存在于进程内的\n"
                  "  RetentionRegistry 中，命令退出即消失；在线持续归档需要在持有\n"
@@ -130,6 +136,35 @@ int cmd_restore(int argc, char** argv) {
         usage();
         return 2;
     }
+    if (const char* target = arg_value(argc, argv, "--to-lsn")) {
+        char* endp = nullptr;
+        const unsigned long long v = std::strtoull(target, &endp, 10);
+        if (endp == target || *endp != '\0') {
+            std::fprintf(stderr, "bad --to-lsn: %s\n", target);
+            return 2;
+        }
+        PitrOptions po;
+        po.to_lsn = static_cast<Lsn>(v);
+        po.overwrite = has_flag(argc, argv, "--overwrite");
+        const Result<PitrReport> rep = backup_restore_to_lsn(set, dst, po);
+        if (!rep.ok()) {
+            std::fprintf(stderr, "pitr restore failed: %s\n", rep.error().c_str());
+            return 1;
+        }
+        std::printf(
+            "pitr ok: target=%llu applied_until=%llu checkpoint=%llu "
+            "segments=%zu (dropped %zu) -> %s\n",
+            static_cast<unsigned long long>(rep.value().requested_lsn),
+            static_cast<unsigned long long>(rep.value().applied_until),
+            static_cast<unsigned long long>(rep.value().checkpoint_lsn),
+            rep.value().segments, rep.value().segments_dropped,
+            rep.value().dir.c_str());
+        for (const std::string& w : rep.value().warnings) {
+            std::fprintf(stderr, "warning: %s\n", w.c_str());
+        }
+        return 0;
+    }
+
     const Result<RestoreReport> rep =
         backup_restore(set, dst, has_flag(argc, argv, "--overwrite"));
     if (!rep.ok()) {
