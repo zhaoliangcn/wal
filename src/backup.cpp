@@ -1,0 +1,947 @@
+// backup.cpp —— 备份集的创建 / 校验 / 恢复（M1：离线）
+//
+// 与 segment_manager.cpp 的 scan_segment 是**两份**实现，刻意如此：
+// 备份/校验必须在**只读**前提下工作，而 scan_segment 属于引擎内部
+//（`static`，且 open() 会在扫描后截断 torn 尾）。但两边的判据必须逐条一致，
+// 否则会出现「引擎能打开、校验说坏了」或更糟的「校验放行、引擎打不开」。
+// 每条判据都标注了来源，改一边时必须对照另一边。
+#include "wal/backup.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include "wal/buffer_pool.h"
+#include "wal/checkpoint.h"
+#include "wal/crc32c.h"
+#include "wal/dir_lock.h"
+#include "wal/format.h"
+#include "wal/segment_manager.h"
+#include "wal/wal_io.h"
+
+namespace wal {
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr size_t kCopyChunk = 1u << 20;  // 1 MiB
+constexpr uint64_t kSegHdrSize = sizeof(SegmentHeader);
+
+// meta 落盘布局：
+//   MetaHeader（48B，CRC 覆盖前 40B）
+//   BackupSegEntry × seg_count（40B，CRC 覆盖前 32B）
+#pragma pack(push, 1)
+struct MetaHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t flags;          // bit0 = allow_no_checkpoint, bit1 = allow_without_pages
+    uint64_t end_lsn;
+    uint64_t checkpoint_lsn;
+    uint64_t page_bytes;
+    uint32_t page_crc32c;
+    uint32_t seg_count;
+    uint32_t crc32c;         // 覆盖本结构前 40 字节
+    uint32_t reserved;
+};
+#pragma pack(pop)
+static_assert(sizeof(MetaHeader) == 48, "backup meta header must be 48 bytes");
+static_assert(offsetof(MetaHeader, crc32c) == 40, "meta crc offset");
+static_assert(sizeof(BackupSegEntry) == 40, "backup seg entry must be 40 bytes");
+static_assert(offsetof(BackupSegEntry, entry_crc32c) == 36, "seg entry crc offset");
+
+constexpr uint16_t kFlagNoCheckpoint = 1u << 0;
+constexpr uint16_t kFlagNoPages = 1u << 1;
+
+bool read_at(int fd, uint64_t off, void* buf, size_t n) {
+    auto* p = static_cast<std::byte*>(buf);
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = io::pread(fd, p + done, n - done, off + done);
+        if (r <= 0) return false;
+        done += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool write_at(int fd, uint64_t off, const void* buf, size_t n) {
+    const auto* p = static_cast<const std::byte*>(buf);
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = io::pwrite(fd, p + done, n - done, off + done);
+        if (r <= 0) return false;
+        done += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool all_zero(const std::byte* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (p[i] != std::byte{0}) return false;
+    }
+    return true;
+}
+
+bool file_exists(const std::string& path) {
+    std::error_code ec;
+    return fs::exists(path, ec) && !ec;
+}
+
+uint64_t file_size_path(const std::string& path) {
+    const int fd = io::open_rd(path.c_str());
+    if (fd < 0) return 0;
+    const uint64_t n = io::file_size(fd);
+    io::close(fd);
+    return n;
+}
+
+// 目录是否存在 / 是否为空。*exists 返回存在性；返回 false 表示「不可用」。
+bool dir_is_empty(const std::string& path, bool* exists, std::string* err) {
+    std::error_code ec;
+    *exists = fs::exists(path, ec);
+    if (ec) {
+        *err = "cannot stat " + path + ": " + ec.message();
+        return false;
+    }
+    if (!*exists) return true;
+    if (!fs::is_directory(path, ec) || ec) {
+        *err = path + " exists but is not a directory";
+        return false;
+    }
+    fs::directory_iterator it(path, ec);
+    if (ec) {
+        *err = "cannot enumerate " + path + ": " + ec.message();
+        return false;
+    }
+    if (it != fs::directory_iterator()) {
+        *err = path + " is not empty";
+        return false;
+    }
+    return true;
+}
+
+// 只读扫描一段。判据逐条对应 src/segment_manager.cpp 的 scan_segment。
+struct SegmentScan {
+    uint64_t seg_no{0};
+    uint64_t valid_bytes{0};
+    uint64_t records{0};
+    Lsn first_lsn{kNullLsn};
+    Lsn last_lsn{kNullLsn};
+    Lsn checkpoint_lsn{kNullLsn};  // 最后一条**可解码**的 CHECKPOINT_END
+    bool truncated_header{false};  // 文件短于段头：滚动中途崩溃的残留
+    std::string error;
+};
+
+SegmentScan scan_segment_ro(const std::string& path, uint64_t expect_seg) {
+    SegmentScan res;
+    res.seg_no = expect_seg;
+
+    const int fd = io::open_rd(path.c_str());
+    if (fd < 0) {
+        res.error = "open failed: " + path;
+        return res;
+    }
+    const uint64_t fsize = io::file_size(fd);
+
+    // 文件短于段头 ⇒ 段滚动「创建文件 / 写段头」之间崩溃的残留。
+    // 不是损坏（segment_manager.cpp:409-426），但它不含任何记录，
+    // 备份时既不能拷也不能当成损坏。
+    if (fsize < kSegHdrSize) {
+        io::close(fd);
+        res.truncated_header = true;
+        return res;
+    }
+
+    SegmentHeader hdr{};
+    if (!read_at(fd, 0, &hdr, sizeof(hdr)) || hdr.magic != kSegmentMagic) {
+        io::close(fd);
+        res.error = "segment header invalid: " + path;
+        return res;
+    }
+    // 只拒绝**更高**版本（format.h:56-60 的策略）；更低版本是坏数据，
+    // 交给下面的 CRC 判定，不在这里发明第二套兼容规则。
+    if (hdr.version > kFormatVersion) {
+        io::close(fd);
+        res.error = "unsupported segment format version " +
+                    std::to_string(hdr.version) + ": " + path;
+        return res;
+    }
+    if (segment_header_crc(hdr) != hdr.crc32c) {
+        io::close(fd);
+        res.error = "segment header CRC mismatch: " + path;
+        return res;
+    }
+    if (hdr.segment_no != expect_seg) {
+        io::close(fd);
+        res.error = "segment_no in header (" + std::to_string(hdr.segment_no) +
+                    ") != filename (" + std::to_string(expect_seg) +
+                    "): " + path;
+        return res;
+    }
+
+    uint64_t off = kSegHdrSize;
+    uint64_t last_valid = kSegHdrSize;
+    while (off + sizeof(WalRecordHeader) <= fsize) {
+        WalRecordHeader rh{};
+        if (!read_at(fd, off, &rh, sizeof(rh))) break;
+        if (rh.magic != kRecordMagic) {
+            res.error = "record magic mismatch at offset " + std::to_string(off) +
+                        ": " + path;
+            break;
+        }
+        const uint64_t total = sizeof(WalRecordHeader) + rh.length;
+        if (off + total > fsize) break;  // 合法 torn 尾（segment_manager.cpp:473）
+
+        std::vector<std::byte> body(rh.length);
+        if (rh.length > 0 && !read_at(fd, off + sizeof(WalRecordHeader),
+                                      body.data(), rh.length)) {
+            break;  // 合法 torn 尾
+        }
+        if (!verify_record(rh, body.empty() ? nullptr : body.data())) {
+            // 声明长度能读完但校验失败：仅当它是文件最后一条时算 torn
+            //（segment_manager.cpp:483-491），否则是真实损坏。
+            if (off + total >= fsize) break;
+            res.error = "record CRC mismatch at offset " + std::to_string(off) +
+                        " (lsn=" + std::to_string(rh.lsn) + "): " + path;
+            break;
+        }
+
+        if (rh.type == static_cast<uint32_t>(RecordType::CHECKPOINT_END)) {
+            // 必须**能解码**才算：只看 type 会把「声明自己是检查点、body
+            // 却坏了」的记录当成可恢复点，而 recover() 会在那里失败。
+            const Result<CheckpointData> ck = decode_checkpoint(body);
+            if (ck.ok()) res.checkpoint_lsn = rh.lsn;
+        }
+
+        if (res.first_lsn == kNullLsn) res.first_lsn = rh.lsn;
+        res.last_lsn = rh.lsn;
+        ++res.records;
+        last_valid = off + total;
+        off += total;
+    }
+    io::close(fd);
+    res.valid_bytes = last_valid;
+    return res;
+}
+
+// 只拷贝 [0, limit) 字节，并返回这些字节的 CRC32C（流式，与 crc32c() 同值）。
+Status copy_prefix(const std::string& src, const std::string& dst, uint64_t limit,
+                   uint32_t* crc_out, uint64_t* bytes_out) {
+    const int rfd = io::open_rd(src.c_str());
+    if (rfd < 0) return Status::Err("open failed: " + src);
+    const uint64_t fsize = io::file_size(rfd);
+    if (fsize < limit) {
+        io::close(rfd);
+        return Status::Err("source shrank while copying: " + src);
+    }
+
+    std::error_code ec;
+    fs::remove(dst, ec);  // open_rw 不截断已存在的文件
+    const int wfd = io::open_rw(dst.c_str());
+    if (wfd < 0) {
+        io::close(rfd);
+        return Status::Err("create failed: " + dst);
+    }
+
+    std::vector<std::byte> buf(kCopyChunk);
+    uint32_t crc = 0xFFFFFFFFu;
+    uint64_t off = 0;
+    while (off < limit) {
+        const size_t want =
+            static_cast<size_t>(std::min<uint64_t>(kCopyChunk, limit - off));
+        if (!read_at(rfd, off, buf.data(), want)) {
+            io::close(rfd);
+            io::close(wfd);
+            return Status::Err("short read at " + std::to_string(off) + ": " + src);
+        }
+        crc = crc32c_extend(crc, buf.data(), want);
+        if (!write_at(wfd, off, buf.data(), want)) {
+            io::close(rfd);
+            io::close(wfd);
+            return Status::Err("short write at " + std::to_string(off) + ": " + dst);
+        }
+        off += want;
+    }
+    const int frc = io::fsync(wfd);
+    io::close(rfd);
+    io::close(wfd);
+    if (frc != 0) return Status::Err("fsync failed: " + dst);
+
+    if (crc_out) *crc_out = crc ^ 0xFFFFFFFFu;
+    if (bytes_out) *bytes_out = limit;
+    return Status::Ok();
+}
+
+// 目录项持久化：kUnsupported 是平台降级（Windows），不是错误；只有 kFailed 报错。
+Status sync_dir(const std::string& dir) {
+    std::string err;
+    const io::DirSyncResult rc = io::fsync_dir(dir, &err);
+    if (rc == io::DirSyncResult::kFailed) {
+        return Status::Err("fsync_dir failed: " + dir + ": " + err);
+    }
+    return Status::Ok();
+}
+
+// child 是否在 parent 之内（按 canonical 路径比较）。用于判断页文件是否
+// 被源目录的 DirLock 覆盖。
+bool is_under(const std::string& child, const std::string& parent) {
+    std::error_code ec;
+    const std::string c = fs::canonical(child, ec).string();
+    if (ec) return false;
+    const std::string p = fs::canonical(parent, ec).string();
+    if (ec) return false;
+    if (c.size() < p.size() || c.compare(0, p.size(), p) != 0) return false;
+    if (c.size() == p.size()) return true;
+    const char sep = c[p.size()];
+    return sep == '/' || sep == '\\';
+}
+
+std::string seg_path(const std::string& dir, uint64_t seg_no) {
+    return dir + "/" + SegmentManager::segment_filename(seg_no);
+}
+
+std::string set_wal_dir(const std::string& set_dir) {
+    return set_dir + "/" + backup_wal_dirname();
+}
+
+// 列出目录中的段号（16 位十进制 + ".wal"），与 segment_manager.cpp:210-235
+// 的解析规则一致：不合格的名字直接忽略，不当成段 0。
+Result<std::vector<uint64_t>> list_segments(const std::string& dir) {
+    std::vector<uint64_t> segs;
+    std::error_code ec;
+    fs::directory_iterator it(dir, ec);
+    if (ec) return Result<std::vector<uint64_t>>::Err("cannot read dir " + dir);
+    for (const auto& entry : it) {
+        const std::string name = entry.path().filename().string();
+        if (name.size() != 20 || name.compare(16, 4, ".wal") != 0) continue;
+        uint64_t seg_no = 0;
+        bool digits = true;
+        for (int i = 0; i < 16; ++i) {
+            const char c = name[static_cast<size_t>(i)];
+            if (c < '0' || c > '9') {
+                digits = false;
+                break;
+            }
+            seg_no = seg_no * 10 + static_cast<uint64_t>(c - '0');
+        }
+        if (digits) segs.push_back(seg_no);
+    }
+    std::sort(segs.begin(), segs.end());
+    return Result<std::vector<uint64_t>>::Ok(std::move(segs));
+}
+
+Status write_meta(const std::string& set_dir, const BackupMeta& meta) {
+    MetaHeader h{};
+    h.magic = kBackupMagic;
+    h.version = kBackupVersion;
+    h.flags = static_cast<uint16_t>(
+        (meta.allow_no_checkpoint ? kFlagNoCheckpoint : 0u) |
+        (meta.allow_without_pages ? kFlagNoPages : 0u));
+    h.end_lsn = meta.end_lsn;
+    h.checkpoint_lsn = meta.checkpoint_lsn;
+    h.page_bytes = meta.page_bytes;
+    h.page_crc32c = meta.page_crc32c;
+    h.seg_count = static_cast<uint32_t>(meta.segments.size());
+    h.crc32c = crc32c(&h, offsetof(MetaHeader, crc32c));
+
+    std::vector<std::byte> bytes(sizeof(MetaHeader) +
+                                 meta.segments.size() * sizeof(BackupSegEntry));
+    std::memcpy(bytes.data(), &h, sizeof(h));
+    size_t off = sizeof(MetaHeader);
+    for (const BackupSegEntry& e : meta.segments) {
+        BackupSegEntry copy = e;
+        copy.entry_crc32c = crc32c(&copy, offsetof(BackupSegEntry, entry_crc32c));
+        std::memcpy(bytes.data() + off, &copy, sizeof(copy));
+        off += sizeof(copy);
+    }
+
+    const std::string final_path = set_dir + "/" + backup_meta_filename();
+    const std::string tmp_path = final_path + ".tmp";
+    std::error_code ec;
+    fs::remove(tmp_path, ec);
+    const int fd = io::open_rw(tmp_path.c_str());
+    if (fd < 0) return Status::Err("create failed: " + tmp_path);
+    const bool wrote = write_at(fd, 0, bytes.data(), bytes.size());
+    const int frc = io::fsync(fd);
+    io::close(fd);
+    if (!wrote) return Status::Err("write failed: " + tmp_path);
+    if (frc != 0) return Status::Err("fsync failed: " + tmp_path);
+
+    std::string err;
+    if (io::rename_file(tmp_path.c_str(), final_path.c_str(), &err) != 0) {
+        return Status::Err("rename failed: " + tmp_path + " -> " + final_path +
+                           ": " + err);
+    }
+    return sync_dir(set_dir);
+}
+
+// 读文件到内存（仅 meta 与页头这种小文件）
+Result<std::vector<std::byte>> read_file(const std::string& path,
+                                         uint64_t max_bytes) {
+    const int fd = io::open_rd(path.c_str());
+    if (fd < 0) return Result<std::vector<std::byte>>::Err("open failed: " + path);
+    const uint64_t size = io::file_size(fd);
+    if (size > max_bytes) {
+        io::close(fd);
+        return Result<std::vector<std::byte>>::Err("file too large: " + path);
+    }
+    std::vector<std::byte> out(size);
+    const bool ok = size == 0 || read_at(fd, 0, out.data(), size);
+    io::close(fd);
+    if (!ok) return Result<std::vector<std::byte>>::Err("read failed: " + path);
+    return Result<std::vector<std::byte>>::Ok(std::move(out));
+}
+
+Result<BackupMeta> read_meta(const std::string& set_dir) {
+    const std::string path = set_dir + "/" + backup_meta_filename();
+    auto raw = read_file(path, 64u << 20);  // 条目上限远小于此（约 160 万段）
+    if (!raw.ok()) return Result<BackupMeta>::Err(raw.error());
+    if (raw.value().size() < sizeof(MetaHeader)) {
+        return Result<BackupMeta>::Err("meta too short: " + path);
+    }
+    MetaHeader h{};
+    std::memcpy(&h, raw.value().data(), sizeof(h));
+    if (h.magic != kBackupMagic) {
+        return Result<BackupMeta>::Err("meta magic mismatch: " + path);
+    }
+    if (h.version != kBackupVersion) {
+        return Result<BackupMeta>::Err("unsupported meta version " +
+                                       std::to_string(h.version) + ": " + path);
+    }
+    if (h.crc32c != crc32c(&h, offsetof(MetaHeader, crc32c))) {
+        return Result<BackupMeta>::Err("meta header CRC mismatch: " + path);
+    }
+    const uint64_t expect = sizeof(MetaHeader) +
+                            static_cast<uint64_t>(h.seg_count) *
+                                sizeof(BackupSegEntry);
+    if (raw.value().size() != expect) {
+        return Result<BackupMeta>::Err("meta size mismatch (seg_count=" +
+                                       std::to_string(h.seg_count) + "): " + path);
+    }
+
+    BackupMeta meta;
+    meta.end_lsn = h.end_lsn;
+    meta.checkpoint_lsn = h.checkpoint_lsn;
+    meta.allow_no_checkpoint = (h.flags & kFlagNoCheckpoint) != 0;
+    meta.allow_without_pages = (h.flags & kFlagNoPages) != 0;
+    meta.page_bytes = h.page_bytes;
+    meta.page_crc32c = h.page_crc32c;
+    meta.segments.reserve(h.seg_count);
+    for (uint32_t i = 0; i < h.seg_count; ++i) {
+        BackupSegEntry e{};
+        std::memcpy(&e,
+                    raw.value().data() + sizeof(MetaHeader) +
+                        static_cast<size_t>(i) * sizeof(BackupSegEntry),
+                    sizeof(e));
+        if (e.entry_crc32c != crc32c(&e, offsetof(BackupSegEntry, entry_crc32c))) {
+            return Result<BackupMeta>::Err("meta entry CRC mismatch at index " +
+                                           std::to_string(i) + ": " + path);
+        }
+        meta.segments.push_back(e);
+    }
+    return Result<BackupMeta>::Ok(std::move(meta));
+}
+
+// 校验页文件。判据与 FilePageStore::read 逐条对齐：
+//   · 尾块 magic + CRC 全对 ⇒ 有效页
+//   · 整槽全零 ⇒ 从未写过的页（稀疏文件的洞）
+//   · 其余 ⇒ 损坏；但若 staging 里有该页的完整镜像，引擎会在打开时修好，
+//     备份校验也必须放行（否则会拒绝一个引擎明明能用的备份）
+Status verify_page_file(const std::string& path, VerifyReport* rep) {
+    const int fd = io::open_rd(path.c_str());
+    if (fd < 0) return Status::Err("open failed: " + path);
+    const uint64_t size = io::file_size(fd);
+
+    if (size < kPageFileHeaderSize) {
+        io::close(fd);
+        return Status::Err("page file shorter than header: " + path);
+    }
+    PageFileHeader h{};
+    if (!read_at(fd, 0, &h, sizeof(h))) {
+        io::close(fd);
+        return Status::Err("read page header failed: " + path);
+    }
+    if (h.magic != kPageFileMagic) {
+        io::close(fd);
+        return Status::Err("page file magic mismatch (v2 file?): " + path);
+    }
+    if (h.version != kPageFileVersion) {
+        io::close(fd);
+        return Status::Err("unsupported page file version " +
+                           std::to_string(h.version) + ": " + path);
+    }
+    if (h.page_size != kPageSize || h.slot_size != kPageSlotSize ||
+        h.dwb_slots != kDwbSlots || h.dwb_slot_size != kDwbSlotSize ||
+        h.dwb_base != kPageDwbBase || h.data_base != kPageDataBase) {
+        io::close(fd);
+        return Status::Err("page file geometry mismatch: " + path);
+    }
+    PageFileHeader hc = h;
+    hc.crc32c = 0;
+    if (crc32c(&hc, sizeof(hc)) != h.crc32c) {
+        io::close(fd);
+        return Status::Err("page file header CRC mismatch: " + path);
+    }
+
+    // 先收集有效的 staging 镜像：page_id → 有完整镜像
+    std::map<uint64_t, bool> staging;
+    std::vector<std::byte> slot(kDwbSlotSize);
+    for (uint32_t i = 0; i < kDwbSlots; ++i) {
+        const uint64_t off = kPageDwbBase + static_cast<uint64_t>(i) * kDwbSlotSize;
+        if (off + kDwbSlotSize > size) break;
+        if (!read_at(fd, off, slot.data(), slot.size())) {
+            io::close(fd);
+            return Status::Err("read staging slot failed: " + path);
+        }
+        DwbSlotTrailer tr{};
+        std::memcpy(&tr, slot.data() + kPageSize, sizeof(tr));
+        if (tr.magic != kDwbSlotMagic) continue;  // 已作废
+        if (crc32c(slot.data(), kPageSize) != tr.crc32c) {
+            io::close(fd);
+            return Status::Err("staging slot " + std::to_string(i) +
+                               " CRC mismatch: " + path);
+        }
+        staging[tr.page_id] = true;
+        ++rep->staging_slots;
+    }
+
+    // 逐页槽
+    std::vector<std::byte> pslot(kPageSlotSize);
+    uint64_t off = kPageDataBase;
+    uint64_t page_id = 1;
+    while (off + kPageSlotSize <= size) {
+        if (!read_at(fd, off, pslot.data(), pslot.size())) {
+            io::close(fd);
+            return Status::Err("read page slot " + std::to_string(page_id) +
+                               " failed: " + path);
+        }
+        PageTrailer tr{};
+        std::memcpy(&tr, pslot.data() + kPageSize, sizeof(tr));
+        if (tr.magic == kPageTrailerMagic &&
+            crc32c(pslot.data(), kPageSize) == tr.crc32c) {
+            ++rep->pages;
+        } else if (all_zero(pslot.data(), pslot.size())) {
+            // 从未写过的页：稀疏文件的洞
+        } else if (staging.count(page_id) != 0) {
+            ++rep->pages_repairable;
+        } else {
+            io::close(fd);
+            return Status::Err("page slot " + std::to_string(page_id) +
+                               " corrupt at offset " + std::to_string(off) +
+                               " (no staging image): " + path);
+        }
+        off += kPageSlotSize;
+        ++page_id;
+    }
+
+    if (off != size) {
+        // 尾部不足一个槽位：与 FilePageStore::read 的短读语义一致
+        //（buffer_pool.cpp：「槽位从未被完整写过」= 零页，不算损坏）。
+        // 但它意味着备份来自一个**正在写页时**被杀掉的源，必须让调用方知道。
+        rep->warnings.push_back("page file has a trailing partial slot (" +
+                                std::to_string(size - off) +
+                                " bytes); treated as unwritten, per FilePageStore");
+    }
+
+    io::close(fd);
+    return Status::Ok();
+}
+
+// 读整份文件并算 CRC（页文件 / 段的整段校验共用）
+Status file_crc(const std::string& path, uint64_t limit, uint32_t* crc_out,
+                uint64_t* bytes_out) {
+    const int fd = io::open_rd(path.c_str());
+    if (fd < 0) return Status::Err("open failed: " + path);
+    const uint64_t size = io::file_size(fd);
+    if (size < limit) {
+        io::close(fd);
+        return Status::Err("file shorter than expected: " + path);
+    }
+    std::vector<std::byte> buf(kCopyChunk);
+    uint32_t running = 0xFFFFFFFFu;
+    uint64_t off = 0;
+    while (off < limit) {
+        const size_t want =
+            static_cast<size_t>(std::min<uint64_t>(kCopyChunk, limit - off));
+        if (!read_at(fd, off, buf.data(), want)) {
+            io::close(fd);
+            return Status::Err("short read: " + path);
+        }
+        running = crc32c_extend(running, buf.data(), want);
+        off += want;
+    }
+    io::close(fd);
+    if (crc_out) *crc_out = running ^ 0xFFFFFFFFu;
+    if (bytes_out) *bytes_out = limit;
+    return Status::Ok();
+}
+
+}  // namespace
+
+const char* backup_meta_filename() { return "BACKUP.meta"; }
+const char* backup_wal_dirname() { return "wal"; }
+const char* backup_page_filename() { return "pages.dat"; }
+
+Result<BackupMeta> backup_read_meta(const std::string& set_dir) {
+    return read_meta(set_dir);
+}
+
+Result<BackupReport> backup_create(const BackupOptions& opts) {
+    if (opts.source_dir.empty() || opts.dest_dir.empty()) {
+        return Result<BackupReport>::Err("source_dir and dest_dir are required");
+    }
+    if (!file_exists(opts.source_dir)) {
+        return Result<BackupReport>::Err("source dir does not exist: " +
+                                         opts.source_dir);
+    }
+
+    bool dest_exists = false;
+    std::string why;
+    if (!dir_is_empty(opts.dest_dir, &dest_exists, &why)) {
+        return Result<BackupReport>::Err("dest: " + why);
+    }
+
+    // 源目录独占锁：既是「拒绝边写边备」，也防止备份中途有引擎打开源目录。
+    // 锁覆盖整个拷贝过程（不只是校验那一下）。
+    std::error_code ec;
+    std::string canonical;
+    try {
+        canonical = fs::canonical(opts.source_dir, ec).string();
+    } catch (const std::exception&) {
+        return Result<BackupReport>::Err("canonical path failed: " + opts.source_dir);
+    }
+    if (ec) {
+        return Result<BackupReport>::Err("canonical path failed: " + opts.source_dir);
+    }
+    std::string lock_reason;
+    std::unique_ptr<DirLock> lock = DirLock::acquire(canonical, &lock_reason);
+    if (!lock) {
+        return Result<BackupReport>::Err(
+            "source WAL is in use (close the engine before backup): " + lock_reason);
+    }
+
+    auto segs = list_segments(opts.source_dir);
+    if (!segs.ok()) return Result<BackupReport>::Err(segs.error());
+    if (segs.value().empty()) {
+        return Result<BackupReport>::Err("no *.wal segment in " + opts.source_dir);
+    }
+    // 段号必须**相对连续**：回收会丢掉头部段，所以不要求从 0 开始
+    //（design §8.3.3）。缺一段说明源目录本身不一致，备份它没有意义。
+    for (size_t i = 1; i < segs.value().size(); ++i) {
+        if (segs.value()[i] != segs.value()[i - 1] + 1) {
+            return Result<BackupReport>::Err(
+                "segment number gap: " + std::to_string(segs.value()[i - 1]) +
+                " -> " + std::to_string(segs.value()[i]));
+        }
+    }
+
+    BackupMeta meta;
+    meta.allow_no_checkpoint = opts.allow_no_checkpoint;
+    meta.allow_without_pages = opts.allow_without_pages;
+    BackupReport report;
+
+    // 先完整扫描并校验（只读），再拷贝。顺序很重要：拷完才发现源有问题，
+    // 会留下半份备份集，而「半份」比「没有」更危险——它看起来是完整的。
+    std::vector<SegmentScan> scans;
+    scans.reserve(segs.value().size());
+    for (uint64_t seg : segs.value()) {
+        SegmentScan s = scan_segment_ro(seg_path(opts.source_dir, seg), seg);
+        if (!s.error.empty()) return Result<BackupReport>::Err(s.error);
+        if (s.truncated_header) {
+            // 只有**最新**段可能是「创建了文件但没写段头」的残留
+            //（segment_manager.cpp:296-303）；更早的段出现这种形状说明
+            // 目录本身不可信。最新段跳过不拷：它不含任何记录。
+            if (seg != segs.value().back()) {
+                return Result<BackupReport>::Err(
+                    "segment was never fully created but is not the newest: " +
+                    std::to_string(seg));
+            }
+            continue;
+        }
+        scans.push_back(s);
+    }
+    if (scans.empty()) {
+        return Result<BackupReport>::Err("all segments are empty; nothing to back up");
+    }
+
+    for (const SegmentScan& s : scans) {
+        meta.end_lsn = std::max(meta.end_lsn, s.last_lsn);
+        meta.checkpoint_lsn = std::max(meta.checkpoint_lsn, s.checkpoint_lsn);
+        report.records += s.records;
+    }
+    if (meta.checkpoint_lsn == kNullLsn && !opts.allow_no_checkpoint) {
+        return Result<BackupReport>::Err(
+            "no decodable CHECKPOINT_END in WAL: recover() would refuse this set. "
+            "Take a checkpoint before backup, or pass allow_no_checkpoint");
+    }
+    if (opts.page_file.empty() && !opts.allow_without_pages) {
+        return Result<BackupReport>::Err(
+            "page_file is required for a restorable backup (otherwise every page "
+            "reads back as zero); pass allow_without_pages to skip it");
+    }
+    if (!opts.page_file.empty() && !file_exists(opts.page_file)) {
+        return Result<BackupReport>::Err("page file does not exist: " + opts.page_file);
+    }
+    // DirLock 只锁 WAL 目录。页文件若在目录之外（常见布局：
+    // `<root>/wal` + `<root>/pages.dat`），「源已停止写」只能由调用方保证。
+    // 这个空档必须显式说出来 —— 静默当成「已受锁保护」正是本项目最反对的形状。
+    if (!opts.page_file.empty() && !is_under(opts.page_file, opts.source_dir)) {
+        report.warnings.push_back(
+            "page file is outside the locked WAL dir; DirLock does not cover it, "
+            "so the caller must ensure the engine is stopped");
+    }
+
+    const std::string wal_dir = set_wal_dir(opts.dest_dir);
+    fs::create_directories(wal_dir, ec);
+    if (ec) {
+        return Result<BackupReport>::Err("create dir failed: " + wal_dir + ": " +
+                                         ec.message());
+    }
+    Status st = sync_dir(opts.dest_dir);
+    if (!st.ok()) return Result<BackupReport>::Err(st.error());
+
+    // 拷贝段：长度 = valid_bytes，不是文件大小（见文件头约束 3）
+    for (const SegmentScan& s : scans) {
+        BackupSegEntry e{};
+        e.seg_no = s.seg_no;
+        e.first_lsn = s.first_lsn;
+        e.last_lsn = s.last_lsn;
+        const std::string dst = seg_path(wal_dir, s.seg_no);
+        st = copy_prefix(seg_path(opts.source_dir, s.seg_no), dst, s.valid_bytes,
+                         &e.crc32c, &e.bytes);
+        if (!st.ok()) return Result<BackupReport>::Err(st.error());
+        meta.segments.push_back(e);
+        report.segments++;
+        report.wal_bytes += e.bytes;
+    }
+    st = sync_dir(wal_dir);
+    if (!st.ok()) return Result<BackupReport>::Err(st.error());
+
+    // 拷贝页文件（整份，含 staging 区：恢复时的 sweep 要靠它修复撕裂页）
+    if (!opts.page_file.empty()) {
+        const uint64_t page_bytes = file_size_path(opts.page_file);
+        const std::string dst = opts.dest_dir + "/" + backup_page_filename();
+        uint64_t copied = 0;
+        st = copy_prefix(opts.page_file, dst, page_bytes, &meta.page_crc32c, &copied);
+        if (!st.ok()) return Result<BackupReport>::Err(st.error());
+        meta.page_bytes = copied;
+        report.page_bytes = copied;
+        st = sync_dir(opts.dest_dir);
+        if (!st.ok()) return Result<BackupReport>::Err(st.error());
+    }
+
+    // meta 最后写：它的存在即「段与页都已拷贝且 fsync」的证据
+    report.end_lsn = meta.end_lsn;
+    report.checkpoint_lsn = meta.checkpoint_lsn;
+    st = write_meta(opts.dest_dir, meta);
+    if (!st.ok()) return Result<BackupReport>::Err(st.error());
+
+    return Result<BackupReport>::Ok(report);
+}
+
+Result<VerifyReport> backup_verify(const std::string& set_dir) {
+    auto meta_ret = read_meta(set_dir);
+    if (!meta_ret.ok()) return Result<VerifyReport>::Err(meta_ret.error());
+    const BackupMeta& meta = meta_ret.value();
+
+    VerifyReport rep;
+    rep.end_lsn = meta.end_lsn;
+    rep.checkpoint_lsn = meta.checkpoint_lsn;
+
+    if (meta.segments.empty()) {
+        return Result<VerifyReport>::Err("backup set has no segment entries");
+    }
+
+    const std::string wal_dir = set_wal_dir(set_dir);
+    Lsn max_end = kNullLsn;
+    Lsn max_ckpt = kNullLsn;
+    for (size_t i = 0; i < meta.segments.size(); ++i) {
+        const BackupSegEntry& e = meta.segments[i];
+        const std::string path = seg_path(wal_dir, e.seg_no);
+        if (!file_exists(path)) {
+            return Result<VerifyReport>::Err(
+                "segment listed in meta but missing: " + path);
+        }
+        // 段号连续（相对）——单段缺失会让恢复少一段日志而**看起来正常**，
+        // 所以这里必须拒绝，与 manifest 的「清单说有、文件没有」同一口径。
+        if (i > 0 && e.seg_no != meta.segments[i - 1].seg_no + 1) {
+            return Result<VerifyReport>::Err(
+                "segment sequence broken: " +
+                std::to_string(meta.segments[i - 1].seg_no) + " -> " +
+                std::to_string(e.seg_no));
+        }
+
+        SegmentScan s = scan_segment_ro(path, e.seg_no);
+        if (!s.error.empty()) return Result<VerifyReport>::Err(s.error);
+        if (s.truncated_header) {
+            return Result<VerifyReport>::Err("segment in backup set has no header: " +
+                                             path);
+        }
+        if (s.valid_bytes != e.bytes) {
+            return Result<VerifyReport>::Err(
+                "segment byte count mismatch (meta=" + std::to_string(e.bytes) +
+                ", actual=" + std::to_string(s.valid_bytes) + "): " + path);
+        }
+        if (s.first_lsn != e.first_lsn || s.last_lsn != e.last_lsn) {
+            return Result<VerifyReport>::Err(
+                "segment LSN range mismatch (meta " +
+                std::to_string(e.first_lsn) + "-" + std::to_string(e.last_lsn) +
+                ", actual " + std::to_string(s.first_lsn) + "-" +
+                std::to_string(s.last_lsn) + "): " + path);
+        }
+
+        // 整段字节 CRC：记录级 CRC 通过也不代表字节流一致（例如尾部被裁短
+        // 但仍落在记录边界上），所以两层都要。
+        uint32_t crc = 0;
+        uint64_t bytes = 0;
+        Status st = file_crc(path, e.bytes, &crc, &bytes);
+        if (!st.ok()) return Result<VerifyReport>::Err(st.error());
+        if (bytes != e.bytes || crc != e.crc32c) {
+            return Result<VerifyReport>::Err("segment CRC mismatch: " + path);
+        }
+
+        max_end = std::max(max_end, s.last_lsn);
+        max_ckpt = std::max(max_ckpt, s.checkpoint_lsn);
+        rep.segments++;
+        rep.records += s.records;
+        rep.wal_bytes += e.bytes;
+    }
+
+    if (max_end != meta.end_lsn) {
+        return Result<VerifyReport>::Err(
+            "meta end_lsn (" + std::to_string(meta.end_lsn) +
+            ") != max segment last_lsn (" + std::to_string(max_end) + ")");
+    }
+    if (max_ckpt != meta.checkpoint_lsn) {
+        return Result<VerifyReport>::Err(
+            "meta checkpoint_lsn (" + std::to_string(meta.checkpoint_lsn) +
+            ") != max CHECKPOINT_END (" + std::to_string(max_ckpt) + ")");
+    }
+    if (meta.checkpoint_lsn == kNullLsn && !meta.allow_no_checkpoint) {
+        return Result<VerifyReport>::Err(
+            "backup set has no checkpoint but does not declare allow_no_checkpoint");
+    }
+
+    if (meta.page_bytes == 0) {
+        if (!meta.allow_without_pages) {
+            return Result<VerifyReport>::Err(
+                "backup set has no page file but does not declare allow_without_pages");
+        }
+        rep.warnings.push_back(
+            "backup set has no page file: not independently restorable");
+    } else {
+        const std::string page_path = set_dir + "/" + backup_page_filename();
+        if (!file_exists(page_path)) {
+            return Result<VerifyReport>::Err("page file missing: " + page_path);
+        }
+        const uint64_t size = file_size_path(page_path);
+        if (size != meta.page_bytes) {
+            return Result<VerifyReport>::Err(
+                "page file size mismatch (meta=" + std::to_string(meta.page_bytes) +
+                ", actual=" + std::to_string(size) + ")");
+        }
+        uint32_t crc = 0;
+        uint64_t bytes = 0;
+        Status st = file_crc(page_path, meta.page_bytes, &crc, &bytes);
+        if (!st.ok()) return Result<VerifyReport>::Err(st.error());
+        if (crc != meta.page_crc32c) {
+            return Result<VerifyReport>::Err("page file CRC mismatch: " + page_path);
+        }
+        st = verify_page_file(page_path, &rep);
+        if (!st.ok()) return Result<VerifyReport>::Err(st.error());
+    }
+
+    if (!meta.restorable()) {
+        rep.warnings.push_back(
+            "backup set is not independently restorable (see allow_* flags)");
+    }
+    return Result<VerifyReport>::Ok(rep);
+}
+
+Result<RestoreReport> backup_restore(const std::string& set_dir,
+                                     const std::string& dest_dir, bool overwrite) {
+    if (dest_dir.empty()) {
+        return Result<RestoreReport>::Err("dest_dir is required");
+    }
+    auto meta_ret = read_meta(set_dir);
+    if (!meta_ret.ok()) return Result<RestoreReport>::Err(meta_ret.error());
+    const BackupMeta& meta = meta_ret.value();
+    if (!meta.restorable()) {
+        return Result<RestoreReport>::Err(
+            "refusing to restore a set that is not independently restorable "
+            "(needs both a checkpoint and a page file)");
+    }
+
+    // 先完整校验：不校验就恢复等于把损坏扩散到一个新目录，而新目录看起来
+    // 和好的一样。
+    auto ver = backup_verify(set_dir);
+    if (!ver.ok()) {
+        return Result<RestoreReport>::Err("backup set failed verification: " +
+                                          ver.error());
+    }
+
+    std::error_code ec;
+    const bool exists = fs::exists(dest_dir, ec);
+    if (ec) return Result<RestoreReport>::Err("cannot stat " + dest_dir);
+    if (exists) {
+        bool still_exists = false;
+        std::string why;
+        if (!dir_is_empty(dest_dir, &still_exists, &why)) {
+            if (!overwrite) return Result<RestoreReport>::Err("dest: " + why);
+            fs::remove_all(dest_dir, ec);
+            if (ec) {
+                return Result<RestoreReport>::Err("cannot clear " + dest_dir + ": " +
+                                                  ec.message());
+            }
+        }
+    }
+    fs::create_directories(dest_dir, ec);
+    if (ec) {
+        return Result<RestoreReport>::Err("create dir failed: " + dest_dir + ": " +
+                                          ec.message());
+    }
+
+    RestoreReport rep;
+    rep.dir = dest_dir;
+    const std::string wal_dir = set_wal_dir(set_dir);
+    for (const BackupSegEntry& e : meta.segments) {
+        const std::string src = seg_path(wal_dir, e.seg_no);
+        const std::string dst = seg_path(dest_dir, e.seg_no);
+        uint32_t crc = 0;
+        uint64_t bytes = 0;
+        Status st = copy_prefix(src, dst, e.bytes, &crc, &bytes);
+        if (!st.ok()) return Result<RestoreReport>::Err(st.error());
+        if (bytes != e.bytes || crc != e.crc32c) {
+            return Result<RestoreReport>::Err("copied segment changed: " + src);
+        }
+        rep.segments++;
+        rep.wal_bytes += bytes;
+    }
+    // 不写 manifest / .idx / .wal.lock：都是缓存或运行时状态（见文件头）。
+    // 恢复后的 open() 会全量扫描并自行重建清单与索引边车。
+
+    if (meta.page_bytes > 0) {
+        const std::string src = set_dir + "/" + backup_page_filename();
+        const std::string dst = dest_dir + "/" + backup_page_filename();
+        uint32_t crc = 0;
+        uint64_t bytes = 0;
+        Status st = copy_prefix(src, dst, meta.page_bytes, &crc, &bytes);
+        if (!st.ok()) return Result<RestoreReport>::Err(st.error());
+        if (crc != meta.page_crc32c) {
+            return Result<RestoreReport>::Err("copied page file changed: " + src);
+        }
+        rep.page_bytes = bytes;
+    }
+
+    Status st = sync_dir(dest_dir);
+    if (!st.ok()) return Result<RestoreReport>::Err(st.error());
+    return Result<RestoreReport>::Ok(rep);
+}
+
+}  // namespace wal

@@ -59,6 +59,7 @@ add_library(wal
     src/transaction.cpp
     src/checkpoint.cpp
     src/retention.cpp
+    src/backup.cpp
     src/txn_registry.cpp
     src/wal_shipper.cpp
     src/lock_manager.cpp
@@ -172,6 +173,17 @@ add_executable(wal_soak_verdict_test tests/soak_verdict_test.cpp)
 add_executable(wal_fuzz_test tests/fuzz_test.cpp)
 target_link_libraries(wal_fuzz_test PRIVATE wal)
 
+# 备份 / 校验 / 恢复（roadmap 3.4 的 M1：离线备份）
+#
+# 工具本身不进 ctest（它要的是真实目录与真实命令行），判据由 wal_backup_test
+# 覆盖——测试直接调同一套 API，避免「测的是 CLI 还是库」两套口径。
+add_executable(wal_admin tools/wal_admin.cpp)
+target_link_libraries(wal_admin PRIVATE wal)
+
+add_executable(wal_backup_test tests/backup_test.cpp)
+target_link_libraries(wal_backup_test PRIVATE wal)
+add_test(NAME backup COMMAND wal_backup_test backup_data)
+
 # 基准（不是测试，**不注册进 ctest**）。
 #
 # 为什么单独一个目标：基准要的是真实 fsync 与真实页文件，跑一遍是分钟级，
@@ -231,6 +243,7 @@ if(ENABLE_ASAN AND MSVC)
             wal_txn_test wal_ckpt_test wal_lock_test wal_segindex_test
             wal_bgthread_test wal_cvworker_probe wal_retention_test
             wal_shipper_test wal_fuzz_test wal_soak_test
+            wal_backup_test wal_admin
             wal_soak_verdict_test)
         if(ENABLE_BENCH)
             list(APPEND _wal_test_targets wal_bench)
