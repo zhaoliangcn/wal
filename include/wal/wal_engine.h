@@ -80,6 +80,12 @@ public:
     Lsn next_lsn() const noexcept { return allocator_.peek(); }
     bool is_open() const noexcept { return static_cast<bool>(coordinator_); }
 
+    // 本引擎的段目录（= 构造时 WalOptions::dir）。
+    // 归档 / 备份这类只读工具需要定位源段文件。让调用方另传一份路径是
+    // 更差的设计：两份路径不一致时工具会静默读错目录，而唯一能发现它的
+    // 时机是「归档出来的 LSN 与引擎对不上」——已经晚了。
+    const std::string& dir() const noexcept { return segments_.dir(); }
+
     // 本引擎的活跃事务表。
     //
     // **刻意是每引擎一份，而不是进程全局单例**：

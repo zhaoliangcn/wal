@@ -1,10 +1,8 @@
 // backup.cpp —— 备份集的创建 / 校验 / 恢复（M1：离线）
 //
-// 与 segment_manager.cpp 的 scan_segment 是**两份**实现，刻意如此：
-// 备份/校验必须在**只读**前提下工作，而 scan_segment 属于引擎内部
-//（`static`，且 open() 会在扫描后截断 torn 尾）。但两边的判据必须逐条一致，
-// 否则会出现「引擎能打开、校验说坏了」或更糟的「校验放行、引擎打不开」。
-// 每条判据都标注了来源，改一边时必须对照另一边。
+// 段字节流的只读判据在 `segment_reader.h`（与归档共用一份实现）。与之对应
+// 的引擎侧 `scan_segment`（segment_manager.cpp，static）仍是独立实现：
+// open() 会在扫描后截断 torn 尾，语义不同。改任一侧时必须对照另一侧。
 #include "wal/backup.h"
 
 #include <algorithm>
@@ -24,6 +22,7 @@
 #include "wal/dir_lock.h"
 #include "wal/format.h"
 #include "wal/segment_manager.h"
+#include "wal/segment_reader.h"
 #include "wal/wal_io.h"
 
 namespace wal {
@@ -32,7 +31,6 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr size_t kCopyChunk = 1u << 20;  // 1 MiB
-constexpr uint64_t kSegHdrSize = sizeof(SegmentHeader);
 
 // meta 落盘布局：
 //   MetaHeader（48B，CRC 覆盖前 40B）
@@ -58,28 +56,6 @@ static_assert(offsetof(BackupSegEntry, entry_crc32c) == 36, "seg entry crc offse
 
 constexpr uint16_t kFlagNoCheckpoint = 1u << 0;
 constexpr uint16_t kFlagNoPages = 1u << 1;
-
-bool read_at(int fd, uint64_t off, void* buf, size_t n) {
-    auto* p = static_cast<std::byte*>(buf);
-    size_t done = 0;
-    while (done < n) {
-        const ssize_t r = io::pread(fd, p + done, n - done, off + done);
-        if (r <= 0) return false;
-        done += static_cast<size_t>(r);
-    }
-    return true;
-}
-
-bool write_at(int fd, uint64_t off, const void* buf, size_t n) {
-    const auto* p = static_cast<const std::byte*>(buf);
-    size_t done = 0;
-    while (done < n) {
-        const ssize_t r = io::pwrite(fd, p + done, n - done, off + done);
-        if (r <= 0) return false;
-        done += static_cast<size_t>(r);
-    }
-    return true;
-}
 
 bool all_zero(const std::byte* p, size_t n) {
     for (size_t i = 0; i < n; ++i) {
@@ -124,168 +100,6 @@ bool dir_is_empty(const std::string& path, bool* exists, std::string* err) {
         return false;
     }
     return true;
-}
-
-// 只读扫描一段。判据逐条对应 src/segment_manager.cpp 的 scan_segment。
-struct SegmentScan {
-    uint64_t seg_no{0};
-    uint64_t valid_bytes{0};
-    uint64_t records{0};
-    Lsn first_lsn{kNullLsn};
-    Lsn last_lsn{kNullLsn};
-    Lsn checkpoint_lsn{kNullLsn};  // 最后一条**可解码**的 CHECKPOINT_END
-    bool truncated_header{false};  // 文件短于段头：滚动中途崩溃的残留
-    std::string error;
-};
-
-SegmentScan scan_segment_ro(const std::string& path, uint64_t expect_seg) {
-    SegmentScan res;
-    res.seg_no = expect_seg;
-
-    const int fd = io::open_rd(path.c_str());
-    if (fd < 0) {
-        res.error = "open failed: " + path;
-        return res;
-    }
-    const uint64_t fsize = io::file_size(fd);
-
-    // 文件短于段头 ⇒ 段滚动「创建文件 / 写段头」之间崩溃的残留。
-    // 不是损坏（segment_manager.cpp:409-426），但它不含任何记录，
-    // 备份时既不能拷也不能当成损坏。
-    if (fsize < kSegHdrSize) {
-        io::close(fd);
-        res.truncated_header = true;
-        return res;
-    }
-
-    SegmentHeader hdr{};
-    if (!read_at(fd, 0, &hdr, sizeof(hdr)) || hdr.magic != kSegmentMagic) {
-        io::close(fd);
-        res.error = "segment header invalid: " + path;
-        return res;
-    }
-    // 只拒绝**更高**版本（format.h:56-60 的策略）；更低版本是坏数据，
-    // 交给下面的 CRC 判定，不在这里发明第二套兼容规则。
-    if (hdr.version > kFormatVersion) {
-        io::close(fd);
-        res.error = "unsupported segment format version " +
-                    std::to_string(hdr.version) + ": " + path;
-        return res;
-    }
-    if (segment_header_crc(hdr) != hdr.crc32c) {
-        io::close(fd);
-        res.error = "segment header CRC mismatch: " + path;
-        return res;
-    }
-    if (hdr.segment_no != expect_seg) {
-        io::close(fd);
-        res.error = "segment_no in header (" + std::to_string(hdr.segment_no) +
-                    ") != filename (" + std::to_string(expect_seg) +
-                    "): " + path;
-        return res;
-    }
-
-    uint64_t off = kSegHdrSize;
-    uint64_t last_valid = kSegHdrSize;
-    while (off + sizeof(WalRecordHeader) <= fsize) {
-        WalRecordHeader rh{};
-        if (!read_at(fd, off, &rh, sizeof(rh))) break;
-        if (rh.magic != kRecordMagic) {
-            res.error = "record magic mismatch at offset " + std::to_string(off) +
-                        ": " + path;
-            break;
-        }
-        const uint64_t total = sizeof(WalRecordHeader) + rh.length;
-        if (off + total > fsize) break;  // 合法 torn 尾（segment_manager.cpp:473）
-
-        std::vector<std::byte> body(rh.length);
-        if (rh.length > 0 && !read_at(fd, off + sizeof(WalRecordHeader),
-                                      body.data(), rh.length)) {
-            break;  // 合法 torn 尾
-        }
-        if (!verify_record(rh, body.empty() ? nullptr : body.data())) {
-            // 声明长度能读完但校验失败：仅当它是文件最后一条时算 torn
-            //（segment_manager.cpp:483-491），否则是真实损坏。
-            if (off + total >= fsize) break;
-            res.error = "record CRC mismatch at offset " + std::to_string(off) +
-                        " (lsn=" + std::to_string(rh.lsn) + "): " + path;
-            break;
-        }
-
-        if (rh.type == static_cast<uint32_t>(RecordType::CHECKPOINT_END)) {
-            // 必须**能解码**才算：只看 type 会把「声明自己是检查点、body
-            // 却坏了」的记录当成可恢复点，而 recover() 会在那里失败。
-            const Result<CheckpointData> ck = decode_checkpoint(body);
-            if (ck.ok()) res.checkpoint_lsn = rh.lsn;
-        }
-
-        if (res.first_lsn == kNullLsn) res.first_lsn = rh.lsn;
-        res.last_lsn = rh.lsn;
-        ++res.records;
-        last_valid = off + total;
-        off += total;
-    }
-    io::close(fd);
-    res.valid_bytes = last_valid;
-    return res;
-}
-
-// 只拷贝 [0, limit) 字节，并返回这些字节的 CRC32C（流式，与 crc32c() 同值）。
-Status copy_prefix(const std::string& src, const std::string& dst, uint64_t limit,
-                   uint32_t* crc_out, uint64_t* bytes_out) {
-    const int rfd = io::open_rd(src.c_str());
-    if (rfd < 0) return Status::Err("open failed: " + src);
-    const uint64_t fsize = io::file_size(rfd);
-    if (fsize < limit) {
-        io::close(rfd);
-        return Status::Err("source shrank while copying: " + src);
-    }
-
-    std::error_code ec;
-    fs::remove(dst, ec);  // open_rw 不截断已存在的文件
-    const int wfd = io::open_rw(dst.c_str());
-    if (wfd < 0) {
-        io::close(rfd);
-        return Status::Err("create failed: " + dst);
-    }
-
-    std::vector<std::byte> buf(kCopyChunk);
-    uint32_t crc = 0xFFFFFFFFu;
-    uint64_t off = 0;
-    while (off < limit) {
-        const size_t want =
-            static_cast<size_t>(std::min<uint64_t>(kCopyChunk, limit - off));
-        if (!read_at(rfd, off, buf.data(), want)) {
-            io::close(rfd);
-            io::close(wfd);
-            return Status::Err("short read at " + std::to_string(off) + ": " + src);
-        }
-        crc = crc32c_extend(crc, buf.data(), want);
-        if (!write_at(wfd, off, buf.data(), want)) {
-            io::close(rfd);
-            io::close(wfd);
-            return Status::Err("short write at " + std::to_string(off) + ": " + dst);
-        }
-        off += want;
-    }
-    const int frc = io::fsync(wfd);
-    io::close(rfd);
-    io::close(wfd);
-    if (frc != 0) return Status::Err("fsync failed: " + dst);
-
-    if (crc_out) *crc_out = crc ^ 0xFFFFFFFFu;
-    if (bytes_out) *bytes_out = limit;
-    return Status::Ok();
-}
-
-// 目录项持久化：kUnsupported 是平台降级（Windows），不是错误；只有 kFailed 报错。
-Status sync_dir(const std::string& dir) {
-    std::string err;
-    const io::DirSyncResult rc = io::fsync_dir(dir, &err);
-    if (rc == io::DirSyncResult::kFailed) {
-        return Status::Err("fsync_dir failed: " + dir + ": " + err);
-    }
-    return Status::Ok();
 }
 
 // child 是否在 parent 之内（按 canonical 路径比较）。用于判断页文件是否
@@ -367,7 +181,7 @@ Status write_meta(const std::string& set_dir, const BackupMeta& meta) {
     fs::remove(tmp_path, ec);
     const int fd = io::open_rw(tmp_path.c_str());
     if (fd < 0) return Status::Err("create failed: " + tmp_path);
-    const bool wrote = write_at(fd, 0, bytes.data(), bytes.size());
+    const bool wrote = pwrite_exact(fd, 0, bytes.data(), bytes.size());
     const int frc = io::fsync(fd);
     io::close(fd);
     if (!wrote) return Status::Err("write failed: " + tmp_path);
@@ -392,7 +206,7 @@ Result<std::vector<std::byte>> read_file(const std::string& path,
         return Result<std::vector<std::byte>>::Err("file too large: " + path);
     }
     std::vector<std::byte> out(size);
-    const bool ok = size == 0 || read_at(fd, 0, out.data(), size);
+    const bool ok = size == 0 || pread_exact(fd, 0, out.data(), size);
     io::close(fd);
     if (!ok) return Result<std::vector<std::byte>>::Err("read failed: " + path);
     return Result<std::vector<std::byte>>::Ok(std::move(out));
@@ -463,7 +277,7 @@ Status verify_page_file(const std::string& path, VerifyReport* rep) {
         return Status::Err("page file shorter than header: " + path);
     }
     PageFileHeader h{};
-    if (!read_at(fd, 0, &h, sizeof(h))) {
+    if (!pread_exact(fd, 0, &h, sizeof(h))) {
         io::close(fd);
         return Status::Err("read page header failed: " + path);
     }
@@ -495,7 +309,7 @@ Status verify_page_file(const std::string& path, VerifyReport* rep) {
     for (uint32_t i = 0; i < kDwbSlots; ++i) {
         const uint64_t off = kPageDwbBase + static_cast<uint64_t>(i) * kDwbSlotSize;
         if (off + kDwbSlotSize > size) break;
-        if (!read_at(fd, off, slot.data(), slot.size())) {
+        if (!pread_exact(fd, off, slot.data(), slot.size())) {
             io::close(fd);
             return Status::Err("read staging slot failed: " + path);
         }
@@ -516,7 +330,7 @@ Status verify_page_file(const std::string& path, VerifyReport* rep) {
     uint64_t off = kPageDataBase;
     uint64_t page_id = 1;
     while (off + kPageSlotSize <= size) {
-        if (!read_at(fd, off, pslot.data(), pslot.size())) {
+        if (!pread_exact(fd, off, pslot.data(), pslot.size())) {
             io::close(fd);
             return Status::Err("read page slot " + std::to_string(page_id) +
                                " failed: " + path);
@@ -569,7 +383,7 @@ Status file_crc(const std::string& path, uint64_t limit, uint32_t* crc_out,
     while (off < limit) {
         const size_t want =
             static_cast<size_t>(std::min<uint64_t>(kCopyChunk, limit - off));
-        if (!read_at(fd, off, buf.data(), want)) {
+        if (!pread_exact(fd, off, buf.data(), want)) {
             io::close(fd);
             return Status::Err("short read: " + path);
         }
