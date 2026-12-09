@@ -2590,10 +2590,10 @@ fsync p99 告警阈值。必须 offload 到独立线程 + 有界队列。
 - **`DirLock` 只锁 WAL 目录**。常见布局是 `<root>/wal` + `<root>/pages.dat`
   （soak 就是），此时页文件不在锁的覆盖范围内。`BackupReport.warnings` 会
   显式报出来，但「源已停止写」仍由调用方保证——这里没有静默的余地。
-- **没有增量、没有 PITR**：`restore --to-lsn` 是 M4。按段归档已在 9.4 落地，
-  但**备份本身仍不推进 `kBackup` 水位**——推进它的是归档（9.4.4）。备份与
-  归档是两种东西，各自的水位语义不能合并（`retention.h` 的枚举键控只允许
-  一个 `kBackup` 消费者，两者同时存在时必须由一个协调器合成 min）。
+- **没有增量备份**。PITR 与在线备份已分别在 9.5 / 9.6 落地，但**备份本身仍不
+  推进 `kBackup` 水位**——推进它的是归档（9.4.4）。备份与归档是两种东西，各自
+  的水位语义不能合并（`retention.h` 的枚举键控只允许一个 `kBackup` 消费者，
+  两者同时存在时必须由一个协调器合成 min）。
 
 ### 9.4 按段归档（M2）`[已实现：M2]`
 
@@ -2699,6 +2699,114 @@ undo。
 - **归档不删源段**：回收仍由 `reclaim_segments` 按水位决定。把「归档」与
   「回收」合成一个调用会让「归档成功但回收失败」无法表达。
 
+### 9.5 恢复到指定 LSN（M4）`[已实现：M4]`
+
+`backup_restore_to_lsn()`、`wal_admin restore --to-lsn N`，测试
+`tests/pitr_test.cpp`（ctest `pitr`）。
+
+#### 9.5.1 语义
+
+`to_lsn` 是**开区间上界**（与 `WalEngine::truncate` 一致）：保留
+`lsn < to_lsn` 的记录，删掉 `lsn >= to_lsn` 的。结果等于「到 `to_lsn` 为止
+已提交的事务全部生效，`to_lsn` 处仍未提交的事务被回滚」。
+
+实现是 `verify → restore → open → truncate(to_lsn) → close`，**零引擎改动**：
+截断点落在历史段时，`SegmentManager::truncate` 会把该段变成当前段并裁尾
+（`segment_manager.cpp:500-540`），这条路径已被检查点与回收用例覆盖过。
+再写一份截断逻辑只会多一处漂移点。
+
+#### 9.5.2 一条不可验证的前提，决定了整个边界规则
+
+PITR = 页（基线）+ 重放到 `to_lsn`。**页必须不晚于 `to_lsn`**，否则重放
+只能往前加、不能倒退：页上已有的、`to_lsn` 之后的改动会留下来，结果「比要求
+更新」而且看不出来。
+
+这条前提在磁盘上**无法验证**：页格式刻意不持久化 `page_lsn`
+（`buffer_pool.h:86-90`，`PageTrailer.reserved` 恒 0），撕裂能靠尾块 CRC
+发现，「这一页属于哪一刻」却没有留下任何证据。
+
+所以不猜，只用一条可推导的规则把风险关死：
+
+> `create_checkpoint()` 的最后一步是 `pool.flush_dirty(wal)`
+> （`checkpoint.cpp:264-268`）——**检查点返回时页文件正好停在
+> `checkpoint_lsn` 那个状态**，而备份集记录了这个 LSN。
+
+于是 `to_lsn > meta.checkpoint_lsn` 时页基线严格早于目标，重放
+`(checkpoint_lsn, to_lsn)` 必然得到 `to_lsn` 的状态；`to_lsn <=
+checkpoint_lsn` 一律拒绝。代价是 **PITR 只能落到最后一个检查点之后**，
+更早的时间点需要更老的备份集——这是有意的取舍，不是缺口。
+
+#### 9.5.3 另外三条必须拒绝的输入
+
+| 输入 | 为什么拒绝 |
+|---|---|
+| `to_lsn == 0` | 0 是 `kNullLsn`，不是时间点；截断到它会删掉整份 WAL（含检查点） |
+| `to_lsn > end_lsn + 1` | 会「成功」但静默返回比要求更旧的状态（备份集到不了那里） |
+| 在线备份集 + `to_lsn <= end_lsn` | 在线备份的页是在 WAL 末尾拷的，页状态早到哪一刻不可知（见 9.6） |
+
+还有一条**内部不变量**兜底：截断后若仍存在 `lsn >= to_lsn` 的记录，直接
+报错而不是返回成功。probe 时（临时把截断改成空操作）这条先于页码比对触发：
+
+```
+internal: WAL still contains a record at 146 >= target 101 after truncate
+```
+
+#### 9.5.4 判据
+
+| 判据 | 手段 |
+|---|---|
+| 目标落在事务边界 | `to_lsn = 第 3 轮最后一个 COMMIT + 1` → `applied_until` **精确等于**那条 COMMIT；恢复后与「第 3 轮结束」的影子逐字节一致；`redo.applied=32 > 0` |
+| 目标落在事务中间 | `to_lsn = UPDATE 记录 + 1`（COMMIT 被丢掉）→ `applied_until` 精确等于那条 UPDATE；恢复期 Undo 把该 loser 回滚，页仍是第 3 轮的值；`redo.applied=33` |
+| 整份还原 | `to_lsn = end + 1` → 未截断，`segments_dropped=0`，并且**必须有 warning**（否则用户以为做了一次 PITR） |
+| 不静默接受 | `to_lsn ∈ {0, checkpoint, checkpoint-1, end+5}` 四类全部拒绝 |
+| 目标目录 | 非空且无 overwrite 拒绝；有则重做 |
+
+「目标落在事务中间」这条最关键：它同时证明截断点精确、以及截断后的 WAL 仍然
+自洽到可以 analyze + undo。只测「截在提交之后」这两件事都测不到。
+
+### 9.6 在线备份（M3）`[已实现：M3]`
+
+`backup_create_online()`，测试 `tests/online_backup_test.cpp`（ctest
+`online_backup`）。**没有 CLI 入口**：它需要已打开的引擎句柄，外部进程给不出。
+
+#### 9.6.1 与离线备份的差别只有两处，但都影响正确性
+
+- 源目录取 `wal.dir()`，**不取 DirLock**（引擎自己持着它）；
+- 页文件必须保证**拷贝期间不被改写**，否则拷到的是撕裂页。
+
+做法：`pool.flush_dirty(wal)` → 取 `append_gate` **独占** → 记录
+`end_lsn = wal.next_lsn()` → `flush(end-1)` → 拷段与页 → 放闸门。
+持闸门期间新事务的 `update/commit` 阻塞，已 append 未 apply 的在途事务先跑完，
+于是没有页会在拷贝中途被改写。
+
+`flush_dirty` 与 `flush(end-1)` **不是正确性前提**：页比 WAL 旧由 redo 补齐
+（盲重放 + 等长更新幂等）。它们的作用是把差额压小，并保证段文件里确实有
+`<= end_lsn` 的字节（组提交可能还把它们留在 stripe 里，直接 `pread` 会读到
+「文件比 `next_lsn` 短」，扫描器会当成 torn 尾，备份就悄悄少一截）。
+
+#### 9.6.2 代价与边界
+
+- **写请求在拷贝期间被阻塞**，时长 ≈ 页文件 + 已封闭段的拷贝时间。这不是
+  InnoDB 那种「拷贝期间仍可写」的实现，`BackupReport.warnings` 会明说。
+- 不能在**已持有写闸门**的上下文里调用（事务体内、检查点内），否则自己等自己。
+- 调用方不得在另一线程同时调 `pool.flush_dirty()`——那会绕过闸门写页。真发生
+  只会产出 CRC 不符的页，`verify` 显式失败，不会静默。
+- **只能整份恢复，不能 PITR**：见 9.5.3。
+
+#### 9.6.3 判据
+
+写线程持续提交（每事务改一页，记录 COMMIT 的 LSN），主线程在它跑着的时候
+备份；恢复后与 **`end_lsn` 时刻的影子**（含端点）逐字节比对，并断言写入在
+备份之后**确实继续**（`commits after=7`）。
+
+| 判据 | 结果 |
+|---|---|
+| 主判据：恢复后等于 `end_lsn` 时刻的影子，`redo.applied=10 > 0`、`used_checkpoint=1` | 通过 |
+| 快照点精确 | 临时把影子改成不含端点 → 立刻失败（`page 2 differs`），证明判据卡在 `commit == end_lsn` 这条边界上 |
+| 跨段 | 段容量 768 → 4 段（当前段在写 + 已封闭段在拷）仍一致 |
+| 在线判定 | `meta.online=1`；对同一备份集做 PITR 被拒绝 |
+| 负向 | 引擎未打开、目标目录非空 → 拒绝 |
+
 ---
 
 ## 十、测试与验证
@@ -2739,7 +2847,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### 10.3 测试清单 `[已实现]`
 
-22 个 ctest 目标（含 `backup` 与 `archive`，见 9.3 / 9.4）。断电注入的三个目标（`powercut` / `torn` / `metadata`）
+24 个 ctest 目标（含 `backup` / `archive` / `pitr` / `online_backup`，见 9.3 / 9.4 / 9.5 / 9.6）。断电注入的三个目标（`powercut` / `torn` / `metadata`）
 是分钟级的（每个断电点都要重启一次进程、跑完整工作负载），其余目标以
 `recovery` 为主导（本机慢盘上约 2.5 分钟，其余合计十几秒）。修复前用过
 「ON/OFF 两轮 × 全绿」作为门槛，现在由 `ci/run_checks.sh` 的矩阵承担。
@@ -3392,6 +3500,7 @@ data/wal/
 | `Transaction` 调用侧 | 7.8 | 未实现 | WAL-before-page 的调用顺序靠约定，无编译期保障 |
 | 检查点与四维截断 | 8 | 未实现；`truncate()` 不考虑活跃事务/复制槽/备份 | 截断可能删掉仍需保留的日志 |
 | 压缩 / 加密 | 9.2 | 未实现（按段归档已于 9.4 落地，仅 store） | 零第三方依赖；加密还需密钥管理与 nonce 唯一性，须单独立项 |
+| 备份 / PITR | 9.3 / 9.5 / 9.6 | 已实现（离线、在线、`--to-lsn`） | 仅剩「增量备份」与「更早时间点」（需更老备份集或用归档段重建） |
 | 监控指标 | 12.2 | 未实现 | 无法观测 |
 | 性能基准 | 11.3 | 未实现，且原指标自相矛盾 | 无法验证吞吐目标 |
 | k 路归并 | 6.4 | 用 `std::sort` | stripe 数增加后成为瓶颈 |
