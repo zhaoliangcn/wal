@@ -2807,6 +2807,126 @@ internal: WAL still contains a record at 146 >= target 101 after truncate
 | 在线判定 | `meta.online=1`；对同一备份集做 PITR 被拒绝 |
 | 负向 | 引擎未打开、目标目录非空 → 拒绝 |
 
+### 9.7 增量备份（M5）`[已实现：M5]`
+
+`backup_create_incremental()` / `backup_restore_incremental()`，
+`wal_admin incremental` / `restore-incremental`，测试
+`tests/incremental_backup_test.cpp`（ctest `incremental_backup`）。
+
+#### 9.7.1 增量的支点是 M4 那条论断，不是「省空间」
+
+M4 已经把「用重放替代拷贝」做成了：只要页不晚于目标，`redo` 就能补齐差额。
+增量备份是同一论断的另一个用法——恢复时的页由**基线**提供，增量只补
+`(base_end_lsn, new_end_lsn]` 的 WAL。所以增量集里没有 `pages.dat`。
+
+这不是体积优化，它换掉的是唯一无法验证的东西：如果增量也拷页，链上就有两份
+「页状态早到哪一刻不可知」的副本（页格式不持久化 `page_lsn`，见 9.5.2），而
+两份页的先后关系**从磁盘上判不出来**。不拷页就没有这个问题：整条链只有一份
+页，且它来自一个已经被 `verify` 过的全量备份集。
+
+实测：源 305KB 页 + 5 段时，增量是 3 段 / 88 记录 / 5944 字节。
+
+#### 9.7.2 首段必须整段重拷（这条是 probe 逼出来的）
+
+基线时刻末段被裁到当时的 `valid_bytes`；之后同一段又被写入。若增量只拷
+「段号 > `base_last_seg_no`」的段，`base_end_lsn` 之后、该段末尾之前的记录
+就永久丢失。所以范围是 **`[base_last_seg_no, ...]`，含首段、整段重拷**，
+恢复时覆盖基线里的同名段（`copy_prefix` 删除重建，不留旧尾巴）。
+
+**丢失的后果比「少几条记录」严重得多**。把实现临时改成从 `first_idx + 1`
+起扫，并同时撤掉 `verify` 与恢复端的两道首段守卫，取证：
+
+```
+restore: base_segs=3 inc_segs=2 overwritten=0
+recovered: redo applied=0
+```
+
+`redo.applied=0` 说明恢复退化成「页已是最新」——因为裁剪版末段的
+`last_lsn` 与下一段的 `first_lsn` 之间出现 LSN 断层，引擎重建清单时在断层处
+截断了 WAL，**后续段整体静默不可见**。也就是说，这个缺陷的表现不是「数据
+少一截」，而是「WAL 少一半而恢复看起来正常」。判据因此同时卡两处：影子逐
+字节比对，以及 `redo.applied > 0`。
+
+守卫正常时的表现是**早于任何数据损坏就拒绝**（先 verify 自洽性，再恢复端
+三元组）：
+
+```
+incremental set starts at segment 3 but declares base last segment 2
+```
+
+#### 9.7.3 基线身份三元组，外加一条同源证明
+
+`base_end_lsn` + `base_last_seg_no` + `base_page_crc32c`。前两项定位「从哪
+续」，第三项确定「接在哪个页状态上」——两份 `end_lsn` 相同的基线可能有不同
+的页，只有内容 CRC 能把它们分开。恢复时与基线 meta 逐项比对，任一不符即拒绝。
+
+三元组只证明「这是同一份基线」，不证明「源目录就是那个库」。所以创建时还有
+一条硬检查：**基线末段必须是源目录同名段的字节前缀**。基线保存的是源段在备份
+时刻裁到 `valid_bytes` 的副本，源段之后只会在尾部增长——前缀关系是同源的必然
+结果，也是唯一可验证的表征：
+
+```
+base last segment 2 does not match the same segment in the source dir
+(first 1080 bytes differ): this base set belongs to a different database
+```
+
+**缺了这条会怎样**：两个都从段 0 开始、写入轮数相近的小库，段号完全对得上、
+三元组也各自自洽、`end_lsn` 也满足「有新记录」。于是产出一个「A 的页 + B 的
+WAL」的增量集，恢复后的库数据全错，而 `verify`、`redo` 计数、影子之外的任何
+信号都不会报异常。probe 取证：把这条检查短路（`false && ...`），「跨源目录」
+用例立刻失败。
+
+接错基线或接错源都不会让恢复失败，它只会产出一个**带着错误数据、看起来完全
+正常**的库。所以这里没有「尽力而为」的选项。
+
+#### 9.7.4 单层，不做链
+
+不支持「增量接增量」。理由不是实现难度，而是可验证性：每多一层就多一份
+「这一层的页状态是什么」的推理，链上任何一环出错都是静默的。需要更细的恢复
+点时，先 `backup_restore_incremental` 落到目录、再对它做一次全量备份当新
+基线——那一步会重新建立一份有页、可独立恢复、可校验的基线。
+
+同一基线可以产出多份增量，但恢复时只能接一份（段范围重叠，接两份会互相
+覆盖）。这条约束由接口形态保证：`backup_restore_incremental` 每次只接受一个
+增量集。
+
+#### 9.7.5 meta 用扩展块，不改 version
+
+增量信息需要 28 字节（三元组），而 `MetaHeader` 只剩 4 字节 `reserved`。
+选择在头部之后追加一个 `MetaExtIncremental`（32 字节，自带 CRC），由
+`kFlagIncremental` 决定是否存在——**不扩 `MetaHeader`、不升 version**。改了
+version 会让所有既有备份集（包括全量）一起失配；而扩展块方案下，老读者读到
+这一位不认识，会按「48 + n×40」算长度并与实际不符，直接报 size mismatch
+拒绝。这是响亮失败，不是静默误读。
+
+#### 9.7.6 判据
+
+| 判据 | 手段 |
+|---|---|
+| 主判据 | 基线 + 增量落成目录 → `open` + `recover` → 与**最终**影子逐字节一致，`redo.applied=48 > 0` |
+| 段范围 | 增量首段 == 基线末段；末段 == 源末段；段数 == `src_segs - (base_segs - 1)`；`skipped == base_segs - 1` |
+| 真的省了 | 增量段数严格少于源段数（否则「增量」名不副实） |
+| 覆盖正确 | `overwritten == 1`；落成目录的**每个段**与源目录同名段逐字节相同——基线末段是裁剪版、增量里是完整版，覆盖写错会在这里露出来 |
+| 不可当全量 | `backup_restore(inc)` 拒绝（`restorable()` 对增量返回 false） |
+| 接错基线 | 用同源目录此刻再做一个全量当基线 → `base end_lsn (146) != incremental base_end_lsn (74)` 拒绝 |
+| 接错源目录 | 另一库（段号相同、写得更多）当源 → `does not match the same segment in the source dir` 拒绝 |
+| 空增量 | 基线已覆盖到最新 → `no new records after base end_lsn 146` 拒绝 |
+| 缺段 | 删增量首段 → verify 失败（不是当成 torn 尾） |
+| 源被占用 | `DirLock` 拒绝（与离线全量同一口径） |
+
+主判据必须在两个会话之间做一次 `recover` 再继续写——这是真实用法（进程重启
+后不重放就写，事务的 `old image` 会来自过期页）。跳过它，测的就不是这条链路。
+
+#### 9.7.7 已知边界
+
+- **离线**：与全量备份同一口径，要求写者已退出（`DirLock`）。
+- **单层**：见 9.7.4。
+- **不缩短恢复时间**：恢复仍需重放「基线之后」的全部 WAL。增量省的是备份
+  带宽与空间，不是恢复时间。
+- **页码不变**：增量的 `page_bytes=0`，`verify` 会给出「只能与基线一起恢复」
+  的 warning；`restorable()` 返回 false，所以任何走「独立恢复」路径的入口
+  （`backup_restore`、`wal_admin restore`）都会先拒绝。
+
 ---
 
 ## 十、测试与验证
@@ -2847,7 +2967,8 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### 10.3 测试清单 `[已实现]`
 
-24 个 ctest 目标（含 `backup` / `archive` / `pitr` / `online_backup`，见 9.3 / 9.4 / 9.5 / 9.6）。断电注入的三个目标（`powercut` / `torn` / `metadata`）
+25 个 ctest 目标（含 `backup` / `archive` / `pitr` / `online_backup` /
+`incremental_backup`，见 9.3 / 9.4 / 9.5 / 9.6 / 9.7）。断电注入的三个目标（`powercut` / `torn` / `metadata`）
 是分钟级的（每个断电点都要重启一次进程、跑完整工作负载），其余目标以
 `recovery` 为主导（本机慢盘上约 2.5 分钟，其余合计十几秒）。修复前用过
 「ON/OFF 两轮 × 全绿」作为门槛，现在由 `ci/run_checks.sh` 的矩阵承担。
@@ -3500,7 +3621,7 @@ data/wal/
 | `Transaction` 调用侧 | 7.8 | 未实现 | WAL-before-page 的调用顺序靠约定，无编译期保障 |
 | 检查点与四维截断 | 8 | 未实现；`truncate()` 不考虑活跃事务/复制槽/备份 | 截断可能删掉仍需保留的日志 |
 | 压缩 / 加密 | 9.2 | 未实现（按段归档已于 9.4 落地，仅 store） | 零第三方依赖；加密还需密钥管理与 nonce 唯一性，须单独立项 |
-| 备份 / PITR | 9.3 / 9.5 / 9.6 | 已实现（离线、在线、`--to-lsn`） | 仅剩「增量备份」与「更早时间点」（需更老备份集或用归档段重建） |
+| 备份 / PITR / 增量 | 9.3 / 9.5 / 9.6 / 9.7 | 已实现（离线、在线、`--to-lsn`、单层增量） | 仅剩「更早时间点」（需更老备份集或用归档段重建）与「增量链」 |
 | 监控指标 | 12.2 | 未实现 | 无法观测 |
 | 性能基准 | 11.3 | 未实现，且原指标自相矛盾 | 无法验证吞吐目标 |
 | k 路归并 | 6.4 | 用 `std::sort` | stripe 数增加后成为瓶颈 |
