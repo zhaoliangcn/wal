@@ -158,6 +158,24 @@ bool any_interior_hole(const std::set<Lsn>& expected,
     return first_hole(expected, survivors) != kNullLsn;
 }
 
+// 内容级破坏之后，scan 唯一合法的错误形态。
+//
+// destroy:poke 跳过段头、只翻记录区一个字节（见 poke_random_byte），属
+// **内容**破坏而非结构破坏：清单是缓存，open 不扫历史段、也不为每条记录
+// 算 CRC，所以这种破坏在 O(段数) 的 open 里原理上不可见。此时「open 成功、
+// 读到才报错」是设计内的显式失败，判据必须落在「报的是不是显式损坏」上：
+// CRC / magic / truncated 三类合法；越界、内部不一致、假成功一律判失败。
+bool is_explicit_record_corruption(const std::string& why) {
+    static const char* kForms[] = {
+        "CRC mismatch",   "magic mismatch",        "record truncated",
+        "record header truncated", "record body truncated",
+    };
+    for (const char* f : kForms) {
+        if (why.find(f) != std::string::npos) return true;
+    }
+    return false;
+}
+
 // 校验一个已打开的引擎所看到的段目录与扫描结果的自洽性
 bool check_directory(const std::vector<SegmentInfo>& segs,
                      uint64_t capacity, std::string* why) {
@@ -190,6 +208,9 @@ void run_round(const std::string& dir, uint64_t seed, int ops) {
     WalOptions opt;
     opt.dir = dir;
     opt.segment_capacity = 1u << (12 + (rng() % 4));  // 4K~32K，强迫频繁滚动
+    // 本轮是否发生过「内容级」破坏（poke）。它决定最终验证里 scan 报显式
+    // 损坏是否合法——结构破坏（delete / shorten）没有这个豁免。
+    bool content_corrupted = false;
 
     // 模型：已被 flush 确认持久化、且未被显式截断的 LSN。
     // next_expect 必须独立跟踪，不能靠 expected 重建——truncate 之后
@@ -300,6 +321,14 @@ g_trace.push_back("restart");
             {
                 const auto got = e->scan(1, kMaxLsn);
                 if (!got.ok()) {
+                    // 内容级破坏（poke 跳过段头）在 open 期不可见，见
+                    // is_explicit_record_corruption 的说明。结构破坏
+                    // （delete / shorten）没有这个豁免：段缺失或段短于清单
+                    // 声称的长度，open 就必须拒绝。
+                    if (kind == 0 && is_explicit_record_corruption(got.error())) {
+                        content_corrupted = true;
+                        break;   // 记录已不可信，本轮状态无法继续推断
+                    }
                     fail("破坏后 open 成功但 scan 报错: " + got.error());
                     return;
                 }
@@ -339,7 +368,15 @@ g_trace.push_back("restart");
     }
 
     const auto all = f.scan(1, kMaxLsn);
-    if (!all.ok()) { fail("最终 scan 失败: " + all.error()); return; }
+    if (!all.ok()) {
+        if (content_corrupted && is_explicit_record_corruption(all.error())) {
+            std::printf("  内容破坏（poke）被显式拒绝: %s\n",
+                        all.error().c_str());
+            return;   // 显式失败即为正确行为
+        }
+        fail("最终 scan 失败: " + all.error());
+        return;
+    }
     for (size_t i = 1; i < all.value().size(); ++i) {
         REQUIRE(all.value()[i].header.lsn > all.value()[i - 1].header.lsn,
                 "最终 LSN 序列非严格递增");
