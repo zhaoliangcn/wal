@@ -210,6 +210,16 @@ target_link_libraries(wal_incremental_backup_test PRIVATE wal)
 add_test(NAME incremental_backup
          COMMAND wal_incremental_backup_test incremental_data)
 
+# 清单边界一致性（roadmap 4.2 里「open 成功但 scan 报错」的根因回归）
+#
+# 清单路径下 open() 只读清单、不读段内容；读路径原先又以**文件大小**当历史段
+# 扫描上界——两者取的不是同一个数，于是外部截短/追加会被报成引擎损坏，且
+# 「open 接受却读不出」这条不变量被破坏。本用例钉住：短于清单必须拒绝、
+# 超出清单的尾部必须被忽略、两种情况下读出的记录都要与基线逐条一致。
+add_executable(wal_manifest_boundary_test tests/manifest_boundary_test.cpp)
+target_link_libraries(wal_manifest_boundary_test PRIVATE wal)
+add_test(NAME manifest_boundary COMMAND wal_manifest_boundary_test mb_data)
+
 # 基准（不是测试，**不注册进 ctest**）。
 #
 # 为什么单独一个目标：基准要的是真实 fsync 与真实页文件，跑一遍是分钟级，

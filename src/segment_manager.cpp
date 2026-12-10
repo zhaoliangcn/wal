@@ -256,6 +256,33 @@ Status SegmentManager::open() {
             }
             if (consistent) {
                 for (const ManifestEntry& e : men) {
+                    // 清单声称 valid_bytes 字节已持久，磁盘文件却更短 —— 这不是
+                    // 「清单过期」：条目只在段数据 fsync **之后**才追加，所以清单
+                    // 覆盖的长度必然真实存在过。变短只能来自外部破坏（拷贝不全、
+                    // fsck 修复、误 truncate），属于真实数据缺失，必须在 open 期
+                    // 就拒绝。否则 open 接受、读到尾部才报「record truncated」，
+                    // 把缺失推迟给调用方——正是 roadmap 4.2 记录的分裂形态。
+                    // 反过来「文件更长」不报错：超出清单边界的字节不属于这段日志
+                    // （外部追加），read_range 以 valid_bytes 为界忽略它们。
+                    // 代价是每段一次 stat，仍是 O(段数)，不破坏清单的初衷。
+                    const std::string spath =
+                        dir_ + "/" + segment_filename(e.seg_no);
+                    const int sfd = io::open_rd(spath.c_str());
+                    if (sfd < 0) {
+                        return Status::Err(
+                            "segment listed in manifest cannot be opened: " +
+                            segment_filename(e.seg_no));
+                    }
+                    const uint64_t actual =
+                        static_cast<uint64_t>(io::file_size(sfd));
+                    io::close(sfd);
+                    if (actual < e.valid_bytes) {
+                        return Status::Err(
+                            "segment shorter than manifest claims: " +
+                            segment_filename(e.seg_no) + " (file=" +
+                            std::to_string(actual) + ", manifest=" +
+                            std::to_string(e.valid_bytes) + ")");
+                    }
                     SegmentInfo info;
                     info.seg_no = e.seg_no;
                     info.first_lsn = e.first_lsn;
@@ -880,6 +907,22 @@ std::vector<SegmentInfo> dir;
         const uint64_t fsize = static_cast<uint64_t>(io::file_size(rfd));
 
         const bool is_last = (info.seg_no == cur_seg_snap);
+        // 历史段的读取边界是**目录/清单声明的 valid_bytes**，不是文件大小。
+        // 两者会分开：文件被外部截短（拷贝不全、fsck 修复、误 truncate）时
+        // fsize 更小；被外部追加时 fsize 更大。拿 fsize 当边界，会把这两种
+        // 外部故障报成「记录被撕裂 / magic 不符」——看起来像引擎缺陷，实际
+        // 是边界取错了对象。更糟的是它与 open() 的判据分裂：清单路径下
+        // open() 只核对清单、不读数据，因此照样接受，等真正读到才炸，
+        // 「open 成功就必须能读出来」这条不变量就被破坏（roadmap 4.2 的
+        // fuzz 违例正是这个形态：open OK + record truncated / magic mismatch）。
+        // 当前段例外：它的尾部允许 torn write，且 roll 时已按扫描结果
+        // truncate 过，两者本来就相等——用 fsize 保持「合法 torn 尾部」判定。
+        // valid_bytes == 0 表示条目还没被填充（只有 open() 给当前段放的占位
+        // 条目会这样），此时退回 fsize —— 把 0 当「空段」会读不到任何记录。
+        const uint64_t limit =
+            (is_last || info.valid_bytes == 0)
+                ? fsize
+                : std::min(fsize, info.valid_bytes);
         // 历史段用边车索引前移起点。安全性论证：索引项记录的是「某条记录的
         // 起始偏移，且其 LSN ≤ 目标」，段内 LSN 单调不降，故从该项起扫
         // 不会跳过任何 LSN ≥ start 的记录。循环顶部的 LSN 过滤保证结果集
@@ -895,7 +938,7 @@ uint64_t off = kSegHdrSize;
     if (is_last) {
         off = start_off;
     } else if (have_hist_off && info.seg_no == hist_seg_no &&
-               hist_start_off < fsize) {
+               hist_start_off < limit) {
         off = hist_start_off;
         used_hist_index = true;
     }
@@ -929,7 +972,7 @@ uint64_t off = kSegHdrSize;
         // 记录读走 RecordReader：顺序缓冲把「头 + 体两次 pread」压成
         // 「每 32 KiB 一次」，判据（读不全 = torn tail / 损坏）一字未改。
         RecordReader reader(rfd, fsize, buffered_reads_, &preads_, &bytes_read_);
-        while (off + sizeof(WalRecordHeader) <= fsize) {
+        while (off + sizeof(WalRecordHeader) <= limit) {
             WalRecordHeader rh{};
             if (!reader.read(off, &rh, sizeof(rh))) {
                 if (is_last) break;  // 尾部头不完整 → 合法 torn write
@@ -937,14 +980,14 @@ uint64_t off = kSegHdrSize;
                     io_err_str("record header truncated", path));
             }
             if (rh.magic != kRecordMagic) {
-                if (is_last && off + sizeof(WalRecordHeader) >= fsize) break;
+                if (is_last && off + sizeof(WalRecordHeader) >= limit) break;
                 return Result<size_t>::Err(
                     io_err_str("record magic mismatch at offset " +
                                    offset_str(off),
                                path));
             }
             const uint64_t total = sizeof(WalRecordHeader) + rh.length;
-            if (off + total > fsize) {
+            if (off + total > limit) {
                 if (is_last) break;  // 尾部记录不完整 → 合法 torn write
                 return Result<size_t>::Err(
                     io_err_str("record truncated at offset " + offset_str(off),
@@ -966,7 +1009,7 @@ uint64_t off = kSegHdrSize;
             }
             if (!verify_record(rec.header,
                                rec.body.empty() ? nullptr : rec.body.data())) {
-                if (is_last && off + total >= fsize) break;  // 合法 torn write
+                if (is_last && off + total >= limit) break;  // 合法 torn write
                 return Result<size_t>::Err(
                     io_err_str("CRC mismatch at offset " + offset_str(off) +
                                    " (lsn=" + std::to_string(rh.lsn) + ")",
