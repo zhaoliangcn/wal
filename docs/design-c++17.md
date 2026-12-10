@@ -6,6 +6,22 @@
 
 ## 〇、变更记录
 
+### 2026-12-10 清单边界：open 与读路径共用一个边界（roadmap 4.2）
+
+- **修一个真实缺陷**：`read_range` 拿文件大小当历史段扫描上界，`open()` 的
+  清单路径又不核对文件长度，于是外部截短 / 追加一个已关闭段会得到「`open`
+  成功 + `scan` 报 record truncated / magic mismatch」。定向探针两种形态都
+  复现（偏移 3752 / 4000），修法与证据见 §7.6.4。
+- **关掉 roadmap 4.2 的开放项**：另一半是判据错配——`destroy:poke` 只翻记录区
+  一个字节，属**内容**破坏，O(段数) 的 `open` 原理上看不见。fuzz 判据改为按
+  破坏类型分流，`wal_fuzz_test 0 94 24` 由 FAIL 转 OK，并打印
+  「内容破坏（poke）被显式拒绝: record truncated at offset 1127」。
+- **补上被跳过两周的注入回归**：powercut 290 点 / torn 469 点 / meta 366 点
+  全量重跑，静默损坏 0、页不可读 0；与 §12 的历史记录对齐，点数浮动见 §12.4。
+- **门禁缺陷**：这三个套件的全量是 44–74 分钟/套，落在 ctest 默认 1500 s 之外
+  → 一直被跳过（不是忘了）。现显式给 10800 s，实测点数记在 §10.3。
+- **新增 `tests/manifest_boundary_test.cpp`**（26 个 ctest 目标）。
+
 ### 2026-11-21 长稳压测：检查点饥饿与两个并发缺陷（roadmap 4.3）
 
 - **新增 `tests/soak_test.cpp`**（19 个 ctest 目标，CI 跑 20 秒）：4 写线程 +
@@ -1305,6 +1321,54 @@ LSN 撞号风险依然存在。）
 检测到挂起后必须**故意泄漏引擎**再返回：挂起时写线程正卡在等一个永远不会来的
 LSN 上，析构会走 `stop_and_join()`，而那个线程永远等不到空洞被填平 —— 于是连
 「报告失败」这一步都会变成卡死。泄漏是这里唯一能让失败信息真正打出来的办法。
+
+#### 7.6.4 清单声明的边界必须同时约束 open 与读路径 `[已实现]`
+
+`manifest.h` 的前提是「清单是缓存，段文件才是真相」：`open()` 走清单路径时
+只读清单、不读段内容，启动成本因此是 O(段数) 而不是 O(WAL 字节数)。这条
+优化有一个必须配套的不变量：
+
+> **清单声明的 `valid_bytes` 就是该历史段的读取边界。**
+> `open()` 用它判断「文件够不够长」，`read_range` 用它判断「读到哪为止」。
+
+旧实现只有一半：`read_range_stream` 拿 `io::file_size(fd)` 当扫描上界，
+`open()` 的清单路径则不核对文件长度。两个数一旦分离就产生两种分裂，都被
+定向探针复现（4 KB 段容量的库，写满多段关闭后改一个已关闭段，再 `open` +
+`scan`）：
+
+| 外部改动 | 旧行为 | 为什么错 |
+|---|---|---|
+| 段被截短 100 字节 | `open` OK，`scan` 报 `record truncated at offset 3752` | 数据确实缺失，`open` 却接受了目录，缺失被推迟给调用方 |
+| 段被追加 64 字节垃圾 | `open` OK，`scan` 报 `record magic mismatch at offset 4000` | 清单边界外的字节不属于这段日志，报成「记录损坏」是冤枉引擎 |
+
+修法两条，落在同一个逻辑单元上：
+
+1. `open()` 的清单路径逐段核对 `file_size >= valid_bytes`，短了直接拒绝
+   （`segment shorter than manifest claims: 0000000000000000.wal (file=3900,
+   manifest=4000)`）。这不是「清单过期」——条目只在段数据 fsync **之后**
+   才追加，所以清单覆盖的长度必然真实存在过；变短只能来自外部破坏
+   （拷贝不全、fsck、误 truncate）。代价是每段一次 stat，仍是 O(段数)。
+2. `read_range_stream` 的历史段扫描上界改为 `min(fsize, valid_bytes)`。
+   当前段仍用 `fsize`：它的尾部允许 torn write，且 `roll_to_locked` 已按
+   扫描结果 truncate 过，两者本来就相等。`valid_bytes == 0` 时退回 `fsize`
+   ——只有 `open()` 给当前段放的占位条目会是 0，把 0 当「空段」会读不到
+   任何记录。
+
+**`open` 的校验边界到这里为止：结构，不含记录内容。** 记录级破坏（翻一个
+body 字节、把 `length` 改大）原理上无法在 O(段数) 的 `open` 里发现——那要求
+全扫全部记录算 CRC，等于放弃清单。判据因此必须分开：
+
+- **结构破坏**（段缺失 / 段短于清单 / 段头 CRC 坏）→ `open` 必须拒绝；
+- **内容破坏**（记录区被改）→ `open` 可以接受，但读到那里必须报**显式**
+  损坏（CRC / magic / truncated）。静默读出旧值或半新半旧仍是红线。
+
+`tests/fuzz_test.cpp` 原先对两者用同一条判据（`open` 成功 ⇒ `scan` 必须
+成功），于是 `destroy:poke`（跳过段头、只翻记录区一个字节）必然触发它——
+那不是引擎缺陷，是判据与设计边界错配。现在判据按破坏类型分流，内容破坏
+只接受上面三类错误形态（`is_explicit_record_corruption`），假成功照旧判
+失败。`tests/manifest_boundary_test.cpp` 是不变量的定点回归：干净库建基线
+指纹（条数 + 每条 body 的 CRC32C），截短一个已关闭段要求 `open` 拒绝、追加
+垃圾要求 `open` + `scan` 都成功且与基线逐条一致。
 
 ### 7.7 ARIES Analysis `[部分实现]`
 
@@ -2967,11 +3031,20 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### 10.3 测试清单 `[已实现]`
 
-25 个 ctest 目标（含 `backup` / `archive` / `pitr` / `online_backup` /
-`incremental_backup`，见 9.3 / 9.4 / 9.5 / 9.6 / 9.7）。断电注入的三个目标（`powercut` / `torn` / `metadata`）
-是分钟级的（每个断电点都要重启一次进程、跑完整工作负载），其余目标以
-`recovery` 为主导（本机慢盘上约 2.5 分钟，其余合计十几秒）。修复前用过
-「ON/OFF 两轮 × 全绿」作为门槛，现在由 `ci/run_checks.sh` 的矩阵承担。
+26 个 ctest 目标（含 `backup` / `archive` / `pitr` / `online_backup` /
+`incremental_backup`，见 9.3 / 9.4 / 9.5 / 9.6 / 9.7；`manifest_boundary`
+见 7.6.4）。断电注入的三个目标（`powercut` / `torn` / `metadata`）不是
+「分钟级」而是**小时级**：每个断电点都要重启一次子进程、跑完整工作负载，
+点数是实测出来的（2026-12-10：290 / 469 / 366 点）。单点 7–20 s（越靠后的
+点要跑越远的负载），全量在该机上为 44–74 分钟（三个套件并行时的墙钟）。
+其余目标以 `recovery` 为主导（本机慢盘上约 2.5 分钟，其余合计十几秒）。
+修复前用过「ON/OFF 两轮 × 全绿」作为门槛，现在由 `ci/run_checks.sh` 的
+矩阵承担。
+
+> **ctest 默认超时 1500 s 对这三个套件是错的。** 它们会被判成 `Timeout`，
+> 而 Timeout 的语义是「失败」——等于把「慢」报成「缺陷」。这正是这三个
+> 套件在 M1–M5 期间一直没有重跑的真实原因（不是忘了）。CMake 里现给
+> 10800 s 预算，慢就是慢。
 `soak` 是其中唯一按**时间**而非用例数计的（CI 里跑 20 秒的短跑，24h 挂机
 用同一条命令行加长，见 §10.7）。
 
@@ -2991,10 +3064,11 @@ ctest --test-dir build -C Release --output-on-failure
 | `wal_segindex_test` | 稀疏索引边车（写读一致 / 损坏侧车不影响读 / 缺段回退） |
 | `wal_bgthread_test` | 写线程组提交 / 后台刷盘 vs 更新 / 条件变量 worker |
 | `wal_cvworker_probe` | 条件变量触发因素的独立四形状二分（不依赖 WAL，便于跨工具链复现） |
-| `wal_fuzz_test` | 字节级模糊测试（固定种子 + 轮数，CI 里跑；见 roadmap 4.2 的已知开放项） |
-| `wal_powercut_test` | 断电注入：未 fsync 的写整条消失（§12.1，294 点） |
-| `wal_torn_test` | 断电注入：在途写被截断在任意字节（§12.4，473 点，页撕裂必须被 staging 修复） |
-| `wal_meta_test` | 断电注入：rename / unlink / create 未持久（§12.5，369 点） |
+| `wal_fuzz_test` | 字节级模糊测试（固定种子 + 轮数，CI 里跑；判据区分结构破坏与内容破坏，见 7.6.4） |
+| `wal_manifest_boundary_test` | 清单边界一致性：段短于 `valid_bytes` 必须拒绝启动 / 超出部分必须被忽略 / `open` 成功就必须读得出来（§7.6.4） |
+| `wal_powercut_test` | 断电注入：未 fsync 的写整条消失（§12.1，290 点） |
+| `wal_torn_test` | 断电注入：在途写被截断在任意字节（§12.4，469 点，页撕裂必须被 staging 修复） |
+| `wal_meta_test` | 断电注入：rename / unlink / create 未持久（§12.5，366 点） |
 | `wal_soak_test` | 长稳压测：4 写线程 + 周期检查点 + 周期回收 + shipper（§10.7） |
 
 `tests/checkpoint_test.cpp` 中与 ATT 相关的四个用例：
@@ -3982,6 +4056,7 @@ staging（先读 32 字节槽尾块，校验通过才读 4 KB 数据），把有
 | powercut 全量 | 294 点通过，显式损坏 0，修复 379 页 |
 | meta 全量 | 369 点通过，显式损坏 0，修复 362 页（目录项丢失 + doublewrite 同时生效） |
 | 2.3 之后复跑（同一二进制） | torn 469 点 / 修复 640 页、powercut 288 点 / 修复 368 页、meta 365 点 / 修复 382 页——显式损坏一律 0；点数浮动的原因见 §12.4 的说明 |
+| 2026-12-10 复跑（备份 / 归档 / PITR / 在线 / 增量五个里程碑落地之后） | torn 469 点 / 核验 3152 页 / staging 修复 627 页（**open 显式拒绝 1 次**——段头或清单被撕裂后拒绝启动，属设计内行为并单独计数）、powercut 290 点 / 1904 页 / 387 页、meta 366 点 / 2472 页 / 363 页；三者**静默损坏 0、页不可读 0**。全量 44–74 分钟/套，超时预算见 §10.3 |
 | buffer_pool_test | 新增 `doublewrite_repair`：手工摆出「staging 已落盘 + 原位撕裂」现场，断言打开时修好、且抹掉整个 staging 后原位页仍自足 |
 
 **写入放大（实测，按字节）**：一次完整工作负载里页文件共写

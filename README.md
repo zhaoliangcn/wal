@@ -23,7 +23,7 @@
 | PITR | `wal_admin restore --to-lsn N`（或库内 `backup_restore_to_lsn`）：保留 `lsn < N` 的记录后 `recover`，零引擎改动。判据是「该 LSN 时刻的影子逐字节一致」，含「目标落在事务中间 ⇒ 恢复期 Undo」的用例。**只能落到最后一个检查点之后**——页格式不持久化 page_lsn，页基线只能由检查点的 flush_dirty 推导，更早的目标无法证明安全，因此拒绝 |
 | 增量备份 | `wal_admin incremental --wal DIR --base SET --to INC` + `restore-incremental`：**只拷基线末段及其后的 WAL，不拷页**（页由基线提供、redo 补齐，这就是 M4「用重放替代拷贝」的另一次使用）。首段必须整段重拷——基线时刻它被裁到当时的 `valid_bytes`，只拷其后会留下 LSN 断层，引擎重建清单时截断 WAL，后续段静默不可见（probe 取证：撤掉守卫后 `redo.applied=0`）。恢复时校验基线三元组（`end_lsn` / 末段号 / 页 CRC），创建时还要求基线末段是源段的字节前缀（同源证明），接错基线或接错源目录都直接拒绝。单层，不做增量链 |
 | 备份（在线） | 库内 `backup_create_online()`（无 CLI：需要引擎句柄）：持 `append_gate` 独占拷段与页，写请求在拷贝期间阻塞；判据是「快照点精确」——恢复后等于 `end_lsn` 时刻的影子。因页状态早到哪一刻不可知，这种备份集**只能整份恢复，不能 PITR** |
-| 验证 | 25 个 ctest 目标；故障注入；两进程逐事件断电模拟，三种注入模式（内容丢失 294 点 / 内容撕裂 473 点·显式损坏 0·staging 修复 633 页 / 目录项丢失 369 点）；doublewrite 页级自愈（写入放大 2.005×）；长稳压测（4 写线程 + 周期检查点 + 周期回收 + shipper，判据见 design §10.7）；Windows/Linux CI 矩阵 |
+| 验证 | 26 个 ctest 目标；故障注入；两进程逐事件断电模拟，三种注入模式（内容丢失 290 点 / 内容撕裂 469 点·显式损坏 1·staging 修复 627 页 / 目录项丢失 366 点）；doublewrite 页级自愈（写入放大 2.005×）；长稳压测（4 写线程 + 周期检查点 + 周期回收 + shipper，判据见 design §10.7）；Windows/Linux CI 矩阵 |
 | 未覆盖 | 真实断电验证、页文件 v2→v3 迁移工具、增量链与更早时间点、归档压缩/加密、生产监控 |
 
 详见 [`docs/design-c++17.md`](docs/design-c++17.md)（权威设计与实现状态）和 [`docs/roadmap.md`](docs/roadmap.md)（后续方向与优先级）。[`docs/design.md`](docs/design.md) 已废弃，请勿参考。
