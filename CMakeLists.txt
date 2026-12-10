@@ -245,6 +245,14 @@ add_test(NAME fault    COMMAND wal_fault_test)
 add_test(NAME powercut COMMAND wal_powercut_test powercut_data)
 add_test(NAME torn     COMMAND wal_torn_test torn_data)
 add_test(NAME metadata COMMAND wal_meta_test meta_data)
+# 三个注入套件的用时由工作负载规模决定，不是常数：它们对**每一个**断电点
+# 重跑一次完整工作负载（子进程），点数是实测出来的，会随负载增长。
+# 实测（2026-12-10，Release）：metadata 用 2 KB 段容量换频繁段滚动，产出
+# 371 个断电点；torn 除主循环 289 点外还有 18 个边界前缀 × 10 点；powercut
+# 290 点。单点 7–20 s（越靠后的点要跑越远的负载），全量 44–74 分钟（三个
+# 套件并行时的墙钟）——远超 ctest 默认的 1500 s，会被判成「Timeout」，而
+# Timeout 的语义是失败。这里给足 3 h，让慢就是慢。
+set_tests_properties(powercut torn metadata PROPERTIES TIMEOUT 10800)
 add_test(NAME analysis   COMMAND wal_analysis_test)
 add_test(NAME bufferpool COMMAND wal_buffer_pool_test)
 add_test(NAME redo     COMMAND wal_redo_test)
